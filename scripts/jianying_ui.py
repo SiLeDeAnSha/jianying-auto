@@ -69,7 +69,8 @@ CUA_BIN = _resolve_cua_bin()
 CUA_APP = "/Applications/CuaDriver.app"
 JIANYING_APP = _resolve_jianying_app()
 JIANYING_MAIN_BIN = JIANYING_APP if IS_WIN else "/Applications/VideoFusion-macOS.app/Contents/MacOS/VideoFusion-macOS"
-FFPROBE_BIN = shutil.which("ffprobe") or ("" if IS_WIN else "/opt/homebrew/bin/ffprobe")
+FFPROBE_BIN = shutil.which("ffprobe") or ("" if IS_WIN else ("/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").exists() else "/Applications/VideoFusion-macOS.app/Contents/Resources/ffprobe"))
+FFMPEG_BIN = shutil.which("ffmpeg") or ("" if IS_WIN else ("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else "/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg"))
 SESSION = f"jianying-ui-{os.getpid()}"
 KEEP_SESSION = False
 ALLOW_FOREGROUND = False
@@ -1320,6 +1321,181 @@ def cmd_seek(args: argparse.Namespace) -> int:
     res["pid"] = pid
     res["editor_window_id"] = ed_win["window_id"]
     return _emit(res)
+
+
+def _overlay_preview_labels(img_path: Path, labels: list[str], cols: int, tile_w: int, tile_h: int) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+    try:
+        im = Image.open(img_path).convert("RGBA")
+        overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        font = ImageFont.load_default()
+        for idx, text in enumerate(labels):
+            r, c = divmod(idx, cols)
+            x0, y0 = c * tile_w, r * tile_h
+            bar_h = min(22, max(16, tile_h // 10))
+            draw.rectangle([x0, y0, x0 + tile_w, y0 + bar_h], fill=(0, 0, 0, 180))
+            draw.text((x0 + 5, y0 + 3), text[:44], fill=(255, 255, 255, 255), font=font)
+        Image.alpha_composite(im, overlay).convert("RGB").save(img_path, format="PNG")
+        return True
+    except Exception:
+        return False
+
+
+def cmd_preview_frames(args: argparse.Namespace) -> int:
+    """Seek key timestamps in JianYing Editor, capture preview canvas frames, and tile into a visual QC sheet."""
+    pid, ed_win = _require_editor_window(args.draft, wait_sec=args.wait)
+    wid = ed_win["window_id"]
+    bounds = ed_win["bounds"]
+
+    ffmpeg_bin = FFMPEG_BIN or shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise UIError("ffmpeg not found; required to crop and tile preview frames.")
+
+    if args.times:
+        timestamps = [_parse_timecode_sec(tok.strip(), fps=args.fps) for tok in args.times.split(",") if tok.strip()]
+    else:
+        total_sec = args.duration
+        if not total_sec or total_sec <= 0:
+            prog = _read_timeline_progress(pid, ed_win, fps=args.fps)
+            total_sec = prog.get("total_sec")
+        if not total_sec or total_sec <= 0:
+            raise UIError("Cannot auto-compute sample timestamps: timeline total_sec unavailable (pass --times or --duration).")
+        count = max(1, min(args.count, 24))
+        pad = min(0.35, total_sec * 0.05)
+        if count == 1:
+            timestamps = [round(total_sec * 0.5, 3)]
+        else:
+            step = max(0.05, (total_sec - 2 * pad) / (count - 1))
+            timestamps = [round(pad + i * step, 3) for i in range(count)]
+
+    if not timestamps:
+        raise UIError("No target timestamps specified for preview-frames.")
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    keep_dir = Path(args.keep_frames_dir).expanduser().resolve() if args.keep_frames_dir else None
+    if keep_dir:
+        keep_dir.mkdir(parents=True, exist_ok=True)
+
+    cols = max(1, args.cols)
+    tile_w = max(160, args.tile_width)
+    tile_h = max(90, int(round(tile_w * 9 / 16)))
+
+    captured: list[dict[str, Any]] = []
+    labels: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="jy_prev_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        for idx, ts in enumerate(timestamps):
+            if ALLOW_FOREGROUND:
+                _assert_focus_guard(stage=f"preview_frames@{ts:.2f}s")
+            seek_res = _seek_timeline(pid, ed_win, target_sec=ts, fps=args.fps)
+            time.sleep(max(0.15, float(args.settle)))
+
+            raw_shot = tmp / f"raw_{idx:03d}.png"
+            st = cua_call(
+                "get_window_state",
+                {
+                    "pid": pid,
+                    "window_id": wid,
+                    "tree_format": "elements",
+                    "max_elements": 80,
+                    "include_screenshot": True,
+                    "max_image_dimension": 0,
+                    "screenshot_out_file": str(raw_shot),
+                },
+            )
+            if not raw_shot.exists():
+                raise UIError(f"Failed to capture preview screenshot at {ts:.2f}s.")
+
+            sw = int(st.get("screenshot_width") or bounds["width"] or 1920)
+            sh = int(st.get("screenshot_height") or bounds["height"] or 1080)
+            # Default JianYing Editor top-center preview player bounding region (can opt out with --full-window)
+            if args.full_window:
+                vf = (
+                    f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black"
+                )
+            else:
+                cx = int(round(sw * args.crop_x))
+                cy = int(round(sh * args.crop_y))
+                cw = max(64, int(round(sw * args.crop_w)))
+                ch = max(64, int(round(sh * args.crop_h)))
+                vf = (
+                    f"crop={cw}:{ch}:{cx}:{cy},"
+                    f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black"
+                )
+
+            tile_png = tmp / f"tile_{idx:03d}.png"
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_shot), "-vf", vf, "-frames:v", "1", str(tile_png)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0 or not tile_png.exists():
+                raise UIError(f"ffmpeg crop/scale failed at {ts:.2f}s: {proc.stderr.strip()}")
+
+            saved_frame = None
+            if keep_dir:
+                saved_frame = keep_dir / f"frame_{idx:03d}_{ts:.2f}s.png"
+                shutil.copy2(tile_png, saved_frame)
+
+            actual_tc = seek_res.get("after_tc") or f"{ts:.2f}s"
+            labels.append(f"#{idx + 1} req={ts:.2f}s tc={actual_tc}")
+            captured.append(
+                {
+                    "index": idx,
+                    "requested_sec": round(ts, 3),
+                    "actual_sec": seek_res.get("after_sec"),
+                    "actual_tc": actual_tc,
+                    "saved_frame": str(saved_frame) if saved_frame else None,
+                }
+            )
+
+        rows = (len(captured) + cols - 1) // cols
+        tile_proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-framerate",
+                "1",
+                "-i",
+                str(tmp / "tile_%03d.png"),
+                "-vf",
+                f"tile={cols}x{rows}:padding=2:color=black",
+                "-frames:v",
+                "1",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if tile_proc.returncode != 0 or not out_path.exists():
+            raise UIError(f"ffmpeg tile contact sheet failed: {tile_proc.stderr.strip()}")
+
+        labeled = False if args.no_labels else _overlay_preview_labels(out_path, labels, cols, tile_w + 2, tile_h + 2)
+
+    return _emit(
+        {
+            "ok": True,
+            "pid": pid,
+            "editor_window_id": wid,
+            "output": str(out_path),
+            "cols": cols,
+            "rows": rows,
+            "tile_size": [tile_w, tile_h],
+            "labels_drawn": labeled,
+            "frame_count": len(captured),
+            "frames": captured,
+        }
+    )
 
 
 def _select_video_clips(
@@ -3024,6 +3200,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--draft", help="Optional draft name to open first.")
     p_sk.add_argument("--wait", type=float, default=25.0)
     p_sk.set_defaults(func=cmd_seek)
+
+    p_pf = sub.add_parser("preview-frames", help="Seek key timestamps in JianYing Editor and tile preview canvas frames into one visual QC PNG.")
+    p_pf.add_argument("-o", "--output", required=True, help="Output tiled contact-sheet PNG path.")
+    p_pf.add_argument("--times", help="Comma-separated timestamps or timecodes (e.g. '0.5,4.0,8.0,15.0,25.0').")
+    p_pf.add_argument("--count", type=int, default=8, help="Number of evenly spaced frames when --times is omitted (default: 8).")
+    p_pf.add_argument("--duration", type=float, default=0.0, help="Optional timeline duration override in seconds.")
+    p_pf.add_argument("--fps", type=float, default=30.0, help="Timeline FPS for timecode parsing (default: 30).")
+    p_pf.add_argument("--cols", type=int, default=4, help="Grid columns (default: 4).")
+    p_pf.add_argument("--tile-width", type=int, default=480, help="Each preview tile width in px (default: 480).")
+    p_pf.add_argument("--settle", type=float, default=0.35, help="Seconds to wait after seek before capture (default: 0.35).")
+    p_pf.add_argument("--full-window", action="store_true", help="Capture entire Editor window instead of cropping preview canvas.")
+    p_pf.add_argument("--crop-x", type=float, default=0.33, help="Preview canvas crop left ratio (default: 0.33).")
+    p_pf.add_argument("--crop-y", type=float, default=0.06, help="Preview canvas crop top ratio (default: 0.06).")
+    p_pf.add_argument("--crop-w", type=float, default=0.38, help="Preview canvas crop width ratio (default: 0.38).")
+    p_pf.add_argument("--crop-h", type=float, default=0.44, help="Preview canvas crop height ratio (default: 0.44).")
+    p_pf.add_argument("--keep-frames-dir", help="Optional directory to also save individual captured frames.")
+    p_pf.add_argument("--no-labels", action="store_true", help="Skip timestamp label overlays.")
+    p_pf.add_argument("--draft", help="Optional draft name to open first.")
+    p_pf.add_argument("--wait", type=float, default=25.0)
+    p_pf.set_defaults(func=cmd_preview_frames)
 
     p_add = sub.add_parser("add-resource", help="Universal online library adder (music/SFX/effects/filters/stickers/transitions/text).")
     p_add.add_argument("--tab", required=True, help="Top tab name, e.g. 音频, 特效, 滤镜, 转场, 贴纸, 文本, 字幕.")

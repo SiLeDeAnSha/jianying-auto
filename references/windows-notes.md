@@ -33,3 +33,24 @@ Consult this file when running `jianying-auto` natively on Windows 10/11 or dele
    - Top-right borderless titlebar `导出` requires an unblocked foreground window (dismiss system topmost dialogs such as `Windows 安全中心` / UAC prompts on the Windows desktop before running `--allow-foreground export`).
 5. **Legacy 5.x/6.x Export Fallback**:
    - On Windows JianYing 5.x/6.x where UIA controls are still exposed, `export --backend pyjianying` uses `pyJianYingDraft.JianyingController` directly without requiring `cua-driver`.
+
+## Mac → Windows 11 (GPU) Render Handoff Pipeline
+
+Author drafts offline on macOS (`0` UI interruption), then hand off heavy 4K NVENC rendering to a Windows 11 workstation (`RTX 3080 Ti` / discrete GPU):
+
+1. **Option A — Shared NAS / SMB mount (`remap-paths`)**:
+   ```bash
+   python scripts/draft_tools.py remap-paths "我的草稿" \
+     --map "/Volumes/NAS/Media=Z:\Media" \
+     --map "/Users/me/Projects/assets=Z:\RenderAssets" \
+     --target-os windows \
+     --output "/Volumes/NAS/RenderQueue/我的草稿_win" --json
+   ```
+2. **Option B — Self-contained portable bundle (`pack-draft`)**:
+   ```bash
+   python scripts/draft_tools.py pack-draft "我的草稿" \
+     -o "./portable/我的草稿" \
+     --target-root "C:\Users\Administrator\AppData\Local\JianyingPro\User Data\Projects\com.lveditor.draft\我的草稿" \
+     --target-os windows --slim --json
+   ```
+   Copy `./portable/我的草稿` to the Windows draft root (via `scp` / `rsync` / SMB), then run `draft_tools.py validate` and `jianying_ui.py --allow-foreground export --draft "我的草稿" --res 4k --fps 60` + `draft_tools.py qc-mp4` on Windows 11.

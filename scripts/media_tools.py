@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""Zero-dependency audiovisual analysis & preprocessing CLI for jianying-auto (macOS & Windows).
+
+Uses only Python stdlib + ffmpeg/ffprobe (optional Pillow for text overlays on contact sheets).
+Every subcommand emits a single structured JSON object to stdout and exits 0 on success.
+
+Subcommands:
+  probe          Probe media file(s) or a directory for duration, resolution, fps, codecs.
+  contact-sheet  Generate tiled PNG contact sheet(s) + cell-to-timestamp/file JSON map.
+  speech-pauses  Analyze mono PCM RMS energy to detect speech segments & natural pauses.
+  detect-beats   Estimate BPM, beat grid, energy drops, and recommended beat-aligned trim start.
+  duck-bgm       Render a 48kHz stereo smoothly ducked BGM WAV with fades and no clicks.
+  audit-color    Run FFmpeg signalstats across clips to measure exposure/saturation & suggest native offsets.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mts", ".m2ts", ".webm", ".ts"}
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+ALL_MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS
+
+
+def _find_binary(name: str) -> str:
+    env_key = f"JIANYING_{name.upper()}"
+    if os.environ.get(env_key) and Path(os.environ[env_key]).exists():
+        return os.environ[env_key]
+    found = shutil.which(name) or (shutil.which(f"{name}.exe") if IS_WIN else None)
+    if found:
+        return found
+    if IS_MAC:
+        for cand in (
+            f"/opt/homebrew/bin/{name}",
+            f"/usr/local/bin/{name}",
+            f"/Applications/VideoFusion-macOS.app/Contents/Resources/{name}",
+        ):
+            if Path(cand).exists():
+                return cand
+    elif IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+        for cand in (
+            Path(local_app) / f"Microsoft/WinGet/Links/{name}.exe",
+            Path(f"C:/ffmpeg/bin/{name}.exe"),
+            Path(local_app) / f"JianyingPro/Apps/{name}.exe",
+        ):
+            if cand.exists():
+                return str(cand)
+    raise FileNotFoundError(f"{name} binary not found on PATH or standard install locations.")
+
+
+def _emit(payload: dict[str, Any], code: int = 0) -> int:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
+
+
+def _parse_fps(rate_str: str | None) -> float:
+    if not rate_str or rate_str in ("0/0", "N/A"):
+        return 0.0
+    if "/" in rate_str:
+        num, den = rate_str.split("/", 1)
+        try:
+            d = float(den)
+            return round(float(num) / d, 3) if d else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return round(float(rate_str), 3)
+    except ValueError:
+        return 0.0
+
+
+def _collect_inputs(paths: list[str], exts: set[str], recursive: bool = True) -> list[Path]:
+    result: list[Path] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                result.append(rp)
+        elif p.is_dir():
+            iterator = p.rglob("*") if recursive else p.glob("*")
+            for child in sorted(iterator):
+                if child.is_file() and not child.name.startswith(".") and child.suffix.lower() in exts:
+                    rp = child.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        result.append(rp)
+        else:
+            raise FileNotFoundError(f"Input path not found: {raw}")
+    return result
+
+
+def probe_file(path: Path, ffprobe_bin: str) -> dict[str, Any]:
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return {"path": str(path), "name": path.name, "ok": False, "error": proc.stderr.strip()}
+    data = json.loads(proc.stdout or "{}")
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    duration = 0.0
+    for cand in (fmt.get("duration"), (v_stream or {}).get("duration"), (a_stream or {}).get("duration")):
+        if cand not in (None, "N/A"):
+            try:
+                duration = round(float(cand), 3)
+                break
+            except ValueError:
+                pass
+
+    info: dict[str, Any] = {
+        "path": str(path),
+        "name": path.name,
+        "ok": True,
+        "size_bytes": path.stat().st_size if path.exists() else 0,
+        "duration_sec": duration,
+        "bit_rate_kbps": round(float(fmt.get("bit_rate", 0)) / 1000.0, 1) if fmt.get("bit_rate") else 0.0,
+        "has_video": v_stream is not None,
+        "has_audio": a_stream is not None,
+    }
+    if v_stream:
+        fps = _parse_fps(v_stream.get("avg_frame_rate")) or _parse_fps(v_stream.get("r_frame_rate"))
+        info.update(
+            {
+                "width": int(v_stream.get("width") or 0),
+                "height": int(v_stream.get("height") or 0),
+                "fps": fps,
+                "video_codec": v_stream.get("codec_name"),
+                "pix_fmt": v_stream.get("pix_fmt"),
+            }
+        )
+    if a_stream:
+        info.update(
+            {
+                "audio_codec": a_stream.get("codec_name"),
+                "sample_rate": int(a_stream.get("sample_rate") or 0),
+                "channels": int(a_stream.get("channels") or 0),
+            }
+        )
+    return info
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    ffprobe_bin = _find_binary("ffprobe")
+    files = _collect_inputs(args.inputs, ALL_MEDIA_EXTS, recursive=not args.no_recursive)
+    if not files:
+        return _emit({"ok": False, "error": "No media files found in given inputs."}, code=1)
+    items = [probe_file(f, ffprobe_bin) for f in files]
+    total_dur = round(sum(i.get("duration_sec", 0.0) for i in items if i.get("ok")), 3)
+    return _emit({"ok": True, "count": len(items), "total_duration_sec": total_dur, "files": items})
+
+
+def _overlay_labels_pillow(img_path: Path, labels: list[str], cols: int, tile_w: int, tile_h: int) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+    try:
+        im = Image.open(img_path).convert("RGBA")
+        overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        font = ImageFont.load_default()
+        for idx, text in enumerate(labels):
+            r, c = divmod(idx, cols)
+            x0, y0 = c * tile_w, r * tile_h
+            bar_h = min(22, max(16, tile_h // 10))
+            draw.rectangle([x0, y0, x0 + tile_w, y0 + bar_h], fill=(0, 0, 0, 175))
+            safe_txt = text.encode("ascii", "replace").decode("ascii")
+            draw.text((x0 + 4, y0 + 3), safe_txt[:42], fill=(255, 255, 255, 255), font=font)
+        combined = Image.alpha_composite(im, overlay).convert("RGB")
+        combined.save(img_path, format="PNG")
+        return True
+    except Exception:
+        return False
+
+
+def cmd_contact_sheet(args: argparse.Namespace) -> int:
+    ffmpeg_bin = _find_binary("ffmpeg")
+    ffprobe_bin = _find_binary("ffprobe")
+    files = _collect_inputs(args.inputs, VIDEO_EXTS, recursive=not args.no_recursive)
+    if not files:
+        return _emit({"ok": False, "error": "No video files found."}, code=1)
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cols = max(1, args.cols)
+    tile_w = max(120, args.tile_width)
+    tile_h = max(68, int(round(tile_w * 9 / 16)))
+
+    cells: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="jy_cs_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        frame_files: list[Path] = []
+        frame_labels: list[str] = []
+
+        if len(files) == 1 and args.mode != "folder":
+            clip = files[0]
+            meta = probe_file(clip, ffprobe_bin)
+            dur = float(meta.get("duration_sec") or 0.0)
+            if dur <= 0:
+                return _emit({"ok": False, "error": f"Unable to determine duration of {clip}"}, code=1)
+            start_s = max(0.0, args.start)
+            end_s = min(dur, args.end) if args.end and args.end > 0 else dur
+            span = max(0.05, end_s - start_s)
+
+            if args.interval and args.interval > 0:
+                timestamps: list[float] = []
+                t = start_s
+                while t < end_s - 0.01 and len(timestamps) < args.max_frames:
+                    timestamps.append(round(t, 3))
+                    t += args.interval
+            else:
+                count = max(1, min(args.frames, args.max_frames))
+                if count == 1:
+                    timestamps = [round(start_s + span * 0.5, 3)]
+                else:
+                    step = span / count
+                    timestamps = [round(start_s + step * (i + 0.5), 3) for i in range(count)]
+
+            for idx, ts in enumerate(timestamps):
+                fp = tmp / f"f_{idx:04d}.png"
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{ts:.3f}",
+                    "-i",
+                    str(clip),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black",
+                    str(fp),
+                ]
+                if subprocess.run(cmd, capture_output=True).returncode == 0 and fp.exists():
+                    r, c = divmod(len(frame_files), cols)
+                    frame_files.append(fp)
+                    frame_labels.append(f"#{idx + 1} {ts:.2f}s")
+                    cells.append(
+                        {
+                            "index": len(frame_files) - 1,
+                            "row": r,
+                            "col": c,
+                            "file": clip.name,
+                            "path": str(clip),
+                            "time_sec": ts,
+                        }
+                    )
+        else:
+            per_clip = max(1, args.per_clip)
+            for clip in files[: args.max_frames]:
+                meta = probe_file(clip, ffprobe_bin)
+                dur = float(meta.get("duration_sec") or 0.0)
+                if dur <= 0:
+                    continue
+                if per_clip == 1:
+                    sample_ts = [round(dur * args.ratio, 3)]
+                else:
+                    sample_ts = [round(dur * ((i + 0.5) / per_clip), 3) for i in range(per_clip)]
+                for ts in sample_ts:
+                    if len(frame_files) >= args.max_frames:
+                        break
+                    fp = tmp / f"f_{len(frame_files):04d}.png"
+                    cmd = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-v",
+                        "error",
+                        "-ss",
+                        f"{ts:.3f}",
+                        "-i",
+                        str(clip),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black",
+                        str(fp),
+                    ]
+                    if subprocess.run(cmd, capture_output=True).returncode == 0 and fp.exists():
+                        r, c = divmod(len(frame_files), cols)
+                        frame_files.append(fp)
+                        stem_short = clip.stem[:20]
+                        frame_labels.append(f"#{len(frame_files)} {stem_short} @{ts:.1f}s")
+                        cells.append(
+                            {
+                                "index": len(frame_files) - 1,
+                                "row": r,
+                                "col": c,
+                                "file": clip.name,
+                                "path": str(clip),
+                                "time_sec": ts,
+                                "duration_sec": dur,
+                                "resolution": f"{meta.get('width', 0)}x{meta.get('height', 0)}",
+                                "fps": meta.get("fps", 0.0),
+                            }
+                        )
+
+        if not frame_files:
+            return _emit({"ok": False, "error": "Failed to extract any frames."}, code=1)
+
+        rows = math.ceil(len(frame_files) / cols)
+        tile_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-framerate",
+            "1",
+            "-i",
+            str(tmp / "f_%04d.png"),
+            "-vf",
+            f"tile={cols}x{rows}:padding=2:color=black",
+            "-frames:v",
+            "1",
+            str(out_path),
+        ]
+        proc = subprocess.run(tile_cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not out_path.exists():
+            return _emit({"ok": False, "error": f"ffmpeg tile failed: {proc.stderr.strip()}"}, code=1)
+
+        labeled = False
+        if not args.no_labels:
+            labeled = _overlay_labels_pillow(out_path, frame_labels, cols, tile_w + 2, tile_h + 2)
+
+    return _emit(
+        {
+            "ok": True,
+            "output": str(out_path),
+            "cols": cols,
+            "rows": rows,
+            "tile_size": [tile_w, tile_h],
+            "frame_count": len(cells),
+            "labels_drawn": labeled,
+            "cells": cells,
+        }
+    )
+
+
+def _decode_mono_pcm16(ffmpeg_bin: str, path: Path, sample_rate: int) -> array.array:
+    cmd = [
+        ffmpeg_bin,
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg PCM decode failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    samples = array.array("h")
+    raw = proc.stdout
+    usable = len(raw) - (len(raw) % 2)
+    samples.frombytes(raw[:usable])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return samples
+
+
+def _rms_db(samples: array.array, start: int, end: int) -> tuple[float, float]:
+    n = max(1, end - start)
+    acc = 0.0
+    peak = 0
+    for v in samples[start:end]:
+        av = abs(v)
+        if av > peak:
+            peak = av
+        acc += v * v
+    rms = math.sqrt(acc / n) / 32768.0
+    peak_f = peak / 32768.0
+    rms_db = round(20.0 * math.log10(max(rms, 1e-6)), 2)
+    peak_db = round(20.0 * math.log10(max(peak_f, 1e-6)), 2)
+    return rms_db, peak_db
+
+
+def cmd_speech_pauses(args: argparse.Namespace) -> int:
+    ffmpeg_bin = _find_binary("ffmpeg")
+    path = Path(args.input).expanduser().resolve()
+    if not path.exists():
+        return _emit({"ok": False, "error": f"File not found: {path}"}, code=1)
+
+    sr = 16000
+    samples = _decode_mono_pcm16(ffmpeg_bin, path, sr)
+    if not samples:
+        return _emit({"ok": False, "error": "No audio samples decoded."}, code=1)
+
+    total_sec = round(len(samples) / sr, 3)
+    win_sec = max(0.02, args.window_sec)
+    win_n = max(1, int(round(sr * win_sec)))
+    overall_rms_db, overall_peak_db = _rms_db(samples, 0, len(samples))
+
+    frames: list[tuple[float, float, float]] = []
+    for i in range(0, len(samples), win_n):
+        t0 = i / sr
+        t1 = min(len(samples), i + win_n) / sr
+        rdb, _ = _rms_db(samples, i, min(len(samples), i + win_n))
+        frames.append((t0, t1, rdb))
+
+    # Auto threshold if not explicitly specified: adapt to noise floor / speech median
+    if args.threshold_db is not None:
+        thresh_db = float(args.threshold_db)
+    else:
+        sorted_dbs = sorted(f[2] for f in frames)
+        p20 = sorted_dbs[int(len(sorted_dbs) * 0.20)]
+        p80 = sorted_dbs[int(len(sorted_dbs) * 0.80)]
+        thresh_db = round(max(-46.0, min(-22.0, p20 + (p80 - p20) * 0.35)), 2)
+
+    pauses: list[dict[str, Any]] = []
+    speech: list[dict[str, Any]] = []
+
+    in_pause = frames[0][2] < thresh_db
+    seg_start = frames[0][0]
+    seg_dbs: list[float] = [frames[0][2]]
+
+    def _flush(is_p: bool, s: float, e: float, dbs: list[float]) -> None:
+        dur = round(e - s, 3)
+        entry = {
+            "start_sec": round(s, 3),
+            "end_sec": round(e, 3),
+            "duration_sec": dur,
+            "avg_db": round(sum(dbs) / max(1, len(dbs)), 2),
+        }
+        if is_p:
+            if dur >= args.min_pause_sec:
+                pauses.append(entry)
+        else:
+            if dur >= args.min_speech_sec:
+                speech.append(entry)
+
+    for t0, t1, db in frames[1:]:
+        cur_pause = db < thresh_db
+        if cur_pause == in_pause:
+            seg_dbs.append(db)
+        else:
+            _flush(in_pause, seg_start, t0, seg_dbs)
+            in_pause = cur_pause
+            seg_start = t0
+            seg_dbs = [db]
+    _flush(in_pause, seg_start, frames[-1][1], seg_dbs)
+
+    # Merge adjacent speech regions separated by gaps shorter than min_pause_sec
+    merged_speech: list[dict[str, Any]] = []
+    for seg in speech:
+        if merged_speech and (seg["start_sec"] - merged_speech[-1]["end_sec"]) < args.min_pause_sec:
+            prev = merged_speech[-1]
+            prev["end_sec"] = seg["end_sec"]
+            prev["duration_sec"] = round(prev["end_sec"] - prev["start_sec"], 3)
+            prev["avg_db"] = round((prev["avg_db"] + seg["avg_db"]) / 2.0, 2)
+        else:
+            merged_speech.append(seg)
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "file": str(path),
+        "duration_sec": total_sec,
+        "overall_rms_db": overall_rms_db,
+        "overall_peak_db": overall_peak_db,
+        "threshold_db": thresh_db,
+        "window_sec": win_sec,
+        "speech_count": len(merged_speech),
+        "pause_count": len(pauses),
+        "speech_segments": merged_speech,
+        "pauses": pauses,
+    }
+    if args.include_timeline:
+        payload["rms_timeline"] = [{"t": round(t0, 2), "db": db} for t0, _, db in frames]
+    return _emit(payload)
+
+
+def cmd_detect_beats(args: argparse.Namespace) -> int:
+    ffmpeg_bin = _find_binary("ffmpeg")
+    path = Path(args.input).expanduser().resolve()
+    if not path.exists():
+        return _emit({"ok": False, "error": f"File not found: {path}"}, code=1)
+
+    sr = 22050
+    samples = _decode_mono_pcm16(ffmpeg_bin, path, sr)
+    if not samples:
+        return _emit({"ok": False, "error": "No audio samples decoded."}, code=1)
+
+    total_sec = len(samples) / sr
+    max_sec = min(total_sec, args.max_sec) if args.max_sec > 0 else total_sec
+    usable_n = int(round(max_sec * sr))
+    hop = int(round(sr * 0.02))  # 20ms hop (50 Hz envelope)
+    hop_sec = hop / sr
+
+    # Compute RMS energy envelope + one-pole low-pass filtered bass energy envelope
+    env: list[float] = []
+    bass_env: list[float] = []
+    lp = 0.0
+    alpha = 0.08  # ~280 Hz low-pass for kick/bass emphasis
+    for i in range(0, usable_n - hop, hop):
+        acc = 0.0
+        bacc = 0.0
+        for v in samples[i : i + hop]:
+            vf = v / 32768.0
+            lp += alpha * (vf - lp)
+            acc += vf * vf
+            bacc += lp * lp
+        env.append(math.sqrt(acc / hop))
+        bass_env.append(math.sqrt(bacc / hop))
+
+    if len(env) < 20:
+        return _emit({"ok": False, "error": "Audio too short for beat detection."}, code=1)
+
+    # Positive first-difference onset strength (weighted 70% bass + 30% fullband)
+    onset: list[float] = [0.0]
+    for i in range(1, len(env)):
+        d_full = max(0.0, env[i] - env[i - 1])
+        d_bass = max(0.0, bass_env[i] - bass_env[i - 1])
+        onset.append(0.7 * d_bass + 0.3 * d_full)
+
+    # Autocorrelation over BPM range [min_bpm, max_bpm]
+    min_lag = max(1, int(round((60.0 / args.max_bpm) / hop_sec)))
+    max_lag = min(len(onset) // 2, int(round((60.0 / args.min_bpm) / hop_sec)))
+    best_lag = min_lag
+    best_score = -1.0
+    for lag in range(min_lag, max_lag + 1):
+        s = 0.0
+        limit = len(onset) - lag
+        for i in range(limit):
+            s += onset[i] * onset[i + lag]
+        score = s / max(1, limit)
+        # Gentle prior toward 90-140 BPM to avoid half/double-time errors
+        cand_bpm = 60.0 / (lag * hop_sec)
+        prior = 1.0 - 0.15 * abs(cand_bpm - 118.0) / 60.0
+        weighted = score * max(0.7, prior)
+        if weighted > best_score:
+            best_score = weighted
+            best_lag = lag
+
+    beat_interval = best_lag * hop_sec
+    bpm = round(60.0 / beat_interval, 2)
+
+    # Find best phase offset in [0, beat_interval)
+    best_phase = 0.0
+    best_phase_score = -1.0
+    step_phase = hop_sec / 2.0
+    p = 0.0
+    while p < beat_interval:
+        s = 0.0
+        t = p
+        while t < max_sec:
+            idx = min(len(onset) - 1, int(round(t / hop_sec)))
+            # Sum small +/-1 frame window
+            lo = max(0, idx - 1)
+            hi = min(len(onset), idx + 2)
+            s += max(onset[lo:hi])
+            t += beat_interval
+        if s > best_phase_score:
+            best_phase_score = s
+            best_phase = p
+        p += step_phase
+
+    # Detect local strong onset peaks
+    mean_on = statistics.mean(onset)
+    std_on = statistics.stdev(onset) if len(onset) > 1 else 0.0
+    peak_thresh = mean_on + 1.5 * std_on
+    min_peak_dist = max(1, int(round(0.20 / hop_sec)))
+    strong_peaks: list[dict[str, Any]] = []
+    last_peak_i = -min_peak_dist
+    for i in range(1, len(onset) - 1):
+        if onset[i] >= peak_thresh and onset[i] >= onset[i - 1] and onset[i] >= onset[i + 1]:
+            if i - last_peak_i >= min_peak_dist:
+                strong_peaks.append({"time_sec": round(i * hop_sec, 3), "strength": round(onset[i], 4)})
+                last_peak_i = i
+
+    # Detect energy surges / drum drops (2s rolling energy jump)
+    win_2s = max(1, int(round(2.0 / hop_sec)))
+    energy_drops: list[dict[str, Any]] = []
+    last_drop = -win_2s
+    for i in range(win_2s, len(env) - win_2s, max(1, int(round(0.5 / hop_sec)))):
+        prev_e = sum(env[i - win_2s : i]) / win_2s
+        next_e = sum(env[i : i + win_2s]) / win_2s
+        ratio = next_e / max(prev_e, 1e-4)
+        if ratio >= 1.35 and next_e > statistics.mean(env) * 0.9 and (i - last_drop) >= win_2s * 2:
+            energy_drops.append({"time_sec": round(i * hop_sec, 3), "energy_ratio": round(ratio, 2)})
+            last_drop = i
+
+    # Build beat grid timestamps
+    beats: list[float] = []
+    t = best_phase
+    while t <= max_sec and len(beats) < args.max_beats:
+        beats.append(round(t, 3))
+        t += beat_interval
+
+    return _emit(
+        {
+            "ok": True,
+            "file": str(path),
+            "duration_sec": round(total_sec, 3),
+            "analyzed_sec": round(max_sec, 3),
+            "bpm": bpm,
+            "beat_interval_sec": round(beat_interval, 4),
+            "first_beat_sec": round(best_phase, 3),
+            "recommended_trim_start_sec": round(best_phase, 3),
+            "energy_drops": energy_drops[:10],
+            "strong_peaks_count": len(strong_peaks),
+            "strong_peaks": strong_peaks[:40],
+            "beats": beats,
+        }
+    )
+
+
+def _parse_duck_spec(spec: str) -> tuple[float, float, float]:
+    # Format: "start-end:db" e.g. "11.5-24.0:-14"
+    m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*-\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*$", spec)
+    if not m:
+        raise ValueError(f"Invalid --duck format {spec!r}; expected 'start-end:db' (e.g. '11.5-24.0:-14').")
+    s, e, db = float(m.group(1)), float(m.group(2)), float(m.group(3))
+    if e <= s:
+        raise ValueError(f"Duck end ({e}) must be greater than start ({s}).")
+    return s, e, db
+
+
+def _db_to_lin(db: float) -> float:
+    return round(10.0 ** (db / 20.0), 6)
+
+
+def cmd_duck_bgm(args: argparse.Namespace) -> int:
+    ffmpeg_bin = _find_binary("ffmpeg")
+    ffprobe_bin = _find_binary("ffprobe")
+    in_path = Path(args.input).expanduser().resolve()
+    if not in_path.exists():
+        return _emit({"ok": False, "error": f"Input BGM not found: {in_path}"}, code=1)
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    base_gain = _db_to_lin(args.base_db)
+    ramp = max(0.05, float(args.ramp))
+    ducks = sorted([_parse_duck_spec(d) for d in (args.duck or [])], key=lambda x: x[0])
+
+    # Build smooth linear-ramp FFmpeg volume expression
+    expr = f"{base_gain}"
+    for s, e, duck_db in ducks:
+        dg = _db_to_lin(duck_db)
+        s_in = max(0.0, s - ramp)
+        e_out = e + ramp
+        # Smoothly interpolate base_gain -> dg across [s_in, s], hold dg across [s, e], return across [e, e_out]
+        term = (
+            f"if(between(t,{s_in:.3f},{s:.3f}),"
+            f"{base_gain}+({dg}-{base_gain})*(t-{s_in:.3f})/{max(0.01, s - s_in):.3f},"
+            f"if(between(t,{s:.3f},{e:.3f}),{dg},"
+            f"if(between(t,{e:.3f},{e_out:.3f}),"
+            f"{dg}+({base_gain}-{dg})*(t-{e:.3f})/{ramp:.3f},{expr})))"
+        )
+        expr = term
+
+    filters: list[str] = [f"volume='{expr}':eval=frame"]
+    if args.fade_in > 0:
+        filters.append(f"afade=t=in:st=0:d={args.fade_in:.3f}:curve=tri")
+    if args.fade_out > 0 and args.duration > args.fade_out:
+        st_out = max(0.0, args.duration - args.fade_out)
+        filters.append(f"afade=t=out:st={st_out:.3f}:d={args.fade_out:.3f}:curve=tri")
+
+    cmd = [ffmpeg_bin, "-y", "-v", "error"]
+    if args.loop:
+        cmd += ["-stream_loop", "-1"]
+    if args.start > 0:
+        cmd += ["-ss", f"{args.start:.3f}"]
+    cmd += ["-i", str(in_path)]
+    if args.duration > 0:
+        cmd += ["-t", f"{args.duration:.3f}"]
+    cmd += [
+        "-vn",
+        "-af",
+        ",".join(filters),
+        "-ar",
+        str(args.sample_rate),
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not out_path.exists():
+        return _emit({"ok": False, "error": f"ffmpeg duck-bgm failed: {proc.stderr.strip()}"}, code=1)
+
+    out_meta = probe_file(out_path, ffprobe_bin)
+    return _emit(
+        {
+            "ok": True,
+            "input": str(in_path),
+            "output": str(out_path),
+            "start_sec": args.start,
+            "duration_sec": out_meta.get("duration_sec"),
+            "sample_rate": out_meta.get("sample_rate"),
+            "channels": out_meta.get("channels"),
+            "base_db": args.base_db,
+            "ramp_sec": ramp,
+            "ducks": [{"start_sec": s, "end_sec": e, "duck_db": db} for s, e, db in ducks],
+            "fade_in_sec": args.fade_in,
+            "fade_out_sec": args.fade_out,
+        }
+    )
+
+
+def _measure_signalstats(ffmpeg_bin: str, path: Path, samples_n: int, duration_sec: float) -> dict[str, Any]:
+    fps_filter = f"fps={max(0.2, samples_n / max(duration_sec, 1.0)):.3f}" if duration_sec > 0 else "fps=1"
+    cmd = [
+        ffmpeg_bin,
+        "-v",
+        "info",
+        "-i",
+        str(path),
+        "-an",
+        "-vf",
+        f"{fps_filter},scale=320:-2,signalstats,metadata=print:file=-",
+        "-frames:v",
+        str(max(1, samples_n)),
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    metrics: dict[str, list[float]] = {k: [] for k in ("YAVG", "YMIN", "YMAX", "SATAVG", "UAVG", "VAVG")}
+    for line in text.splitlines():
+        for key in metrics:
+            token = f"lavfi.signalstats.{key}="
+            if token in line:
+                try:
+                    val = float(line.split(token, 1)[1].strip())
+                    metrics[key].append(val)
+                except ValueError:
+                    pass
+    if not metrics["YAVG"]:
+        return {"ok": False, "error": "signalstats returned no frames"}
+    return {
+        "ok": True,
+        "frames_sampled": len(metrics["YAVG"]),
+        "y_avg": round(statistics.mean(metrics["YAVG"]), 2),
+        "y_min": round(min(metrics["YMIN"]), 2) if metrics["YMIN"] else 0.0,
+        "y_max": round(max(metrics["YMAX"]), 2) if metrics["YMAX"] else 0.0,
+        "sat_avg": round(statistics.mean(metrics["SATAVG"]), 2) if metrics["SATAVG"] else 0.0,
+        "u_avg": round(statistics.mean(metrics["UAVG"]), 2) if metrics["UAVG"] else 128.0,
+        "v_avg": round(statistics.mean(metrics["VAVG"]), 2) if metrics["VAVG"] else 128.0,
+    }
+
+
+def cmd_audit_color(args: argparse.Namespace) -> int:
+    ffmpeg_bin = _find_binary("ffmpeg")
+    ffprobe_bin = _find_binary("ffprobe")
+    files = _collect_inputs(args.inputs, VIDEO_EXTS, recursive=not args.no_recursive)
+    if not files:
+        return _emit({"ok": False, "error": "No video files found."}, code=1)
+
+    rows: list[dict[str, Any]] = []
+    for f in files:
+        meta = probe_file(f, ffprobe_bin)
+        dur = float(meta.get("duration_sec") or 0.0)
+        stats = _measure_signalstats(ffmpeg_bin, f, args.samples, dur)
+        rows.append(
+            {
+                "file": f.name,
+                "path": str(f),
+                "duration_sec": dur,
+                "resolution": f"{meta.get('width', 0)}x{meta.get('height', 0)}",
+                **stats,
+            }
+        )
+
+    valid = [r for r in rows if r.get("ok")]
+    if not valid:
+        return _emit({"ok": False, "error": "All clips failed signalstats.", "clips": rows}, code=1)
+
+    ref_y = float(args.target_y) if args.target_y > 0 else round(statistics.median(r["y_avg"] for r in valid), 2)
+    ref_sat = round(statistics.median(r["sat_avg"] for r in valid), 2)
+
+    outliers: list[str] = []
+    for r in valid:
+        dy = round(r["y_avg"] - ref_y, 2)
+        dsat = round(r["sat_avg"] - ref_sat, 2)
+        # Heuristic mapping to JianYing native KeyframeProperty ranges (-0.5..+0.5)
+        rec_bright = round(max(-0.35, min(0.35, (-dy) / 180.0)), 2)
+        rec_sat = round(max(-0.25, min(0.30, (-dsat) / 140.0 + 0.08)), 2)
+        flags: list[str] = []
+        if dy <= -18.0:
+            flags.append("underexposed")
+        elif dy >= 22.0:
+            flags.append("overexposed")
+        if r["sat_avg"] < 18.0:
+            flags.append("low_saturation_or_log")
+        if flags:
+            outliers.append(f"{r['file']} ({', '.join(flags)}: YAVG={r['y_avg']})")
+        r["delta_y"] = dy
+        r["delta_sat"] = dsat
+        r["flags"] = flags
+        r["suggested_native"] = {
+            "brightness": rec_bright,
+            "contrast": 0.08,
+            "saturation": rec_sat,
+        }
+
+    return _emit(
+        {
+            "ok": True,
+            "count": len(rows),
+            "reference_y_avg": ref_y,
+            "reference_sat_avg": ref_sat,
+            "outliers": outliers,
+            "clips": rows,
+        }
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Zero-dependency audiovisual analysis CLI for jianying-auto.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_pr = sub.add_parser("probe", help="Probe media file(s) or directory for resolution, fps, duration, codecs.")
+    p_pr.add_argument("inputs", nargs="+", help="One or more media files or directories.")
+    p_pr.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
+    p_pr.set_defaults(func=cmd_probe)
+
+    p_cs = sub.add_parser("contact-sheet", help="Generate tiled PNG contact sheet + JSON index.")
+    p_cs.add_argument("inputs", nargs="+", help="Single video file (frame strip) or multiple files/dir (overview).")
+    p_cs.add_argument("-o", "--output", required=True, help="Output PNG path.")
+    p_cs.add_argument("--mode", choices=["auto", "single", "folder"], default="auto")
+    p_cs.add_argument("--cols", type=int, default=4, help="Grid columns (default: 4).")
+    p_cs.add_argument("--tile-width", type=int, default=320, help="Width of each tile in pixels (default: 320).")
+    p_cs.add_argument("--frames", type=int, default=12, help="Single-clip frame count when --interval omitted.")
+    p_cs.add_argument("--interval", type=float, default=0.0, help="Single-clip frame interval in seconds.")
+    p_cs.add_argument("--start", type=float, default=0.0, help="Single-clip start time in seconds.")
+    p_cs.add_argument("--end", type=float, default=0.0, help="Single-clip end time in seconds (0 = full).")
+    p_cs.add_argument("--per-clip", type=int, default=1, help="Multi-clip frames per video (default: 1).")
+    p_cs.add_argument("--ratio", type=float, default=0.35, help="Single-frame sample position ratio (default: 0.35).")
+    p_cs.add_argument("--max-frames", type=int, default=64, help="Maximum total tiles (default: 64).")
+    p_cs.add_argument("--no-labels", action="store_true", help="Skip Pillow text overlay labels.")
+    p_cs.add_argument("--no-recursive", action="store_true")
+    p_cs.set_defaults(func=cmd_contact_sheet)
+
+    p_sp = sub.add_parser("speech-pauses", help="Analyze interview/talking-head RMS energy and detect pauses.")
+    p_sp.add_argument("input", help="Input video or audio file.")
+    p_sp.add_argument("--window-sec", type=float, default=0.10, help="RMS analysis window in seconds (default: 0.10).")
+    p_sp.add_argument("--threshold-db", type=float, default=None, help="Silence threshold dB (default: adaptive).")
+    p_sp.add_argument("--min-pause-sec", type=float, default=0.30, help="Minimum pause duration to report (default: 0.30s).")
+    p_sp.add_argument("--min-speech-sec", type=float, default=0.20, help="Minimum speech segment duration (default: 0.20s).")
+    p_sp.add_argument("--include-timeline", action="store_true", help="Include raw per-window RMS dB timeline.")
+    p_sp.set_defaults(func=cmd_speech_pauses)
+
+    p_bt = sub.add_parser("detect-beats", help="Detect BPM, beat grid, energy drops, and recommended beat-align trim.")
+    p_bt.add_argument("input", help="Input music/audio file.")
+    p_bt.add_argument("--min-bpm", type=float, default=75.0, help="Minimum BPM search bound (default: 75).")
+    p_bt.add_argument("--max-bpm", type=float, default=175.0, help="Maximum BPM search bound (default: 175).")
+    p_bt.add_argument("--max-sec", type=float, default=90.0, help="Max seconds to analyze (default: 90; 0 = full).")
+    p_bt.add_argument("--max-beats", type=int, default=160, help="Max beat timestamps to emit (default: 160).")
+    p_bt.set_defaults(func=cmd_detect_beats)
+
+    p_dk = sub.add_parser("duck-bgm", help="Render smoothly ducked 48kHz stereo BGM WAV.")
+    p_dk.add_argument("input", help="Input BGM audio/video file.")
+    p_dk.add_argument("-o", "--output", required=True, help="Output WAV path.")
+    p_dk.add_argument("--start", type=float, default=0.0, help="Source trim start seconds (e.g. beat offset).")
+    p_dk.add_argument("--duration", type=float, default=30.0, help="Target output duration seconds.")
+    p_dk.add_argument("--base-db", type=float, default=-10.0, help="Base music level in dB (default: -10).")
+    p_dk.add_argument("--duck", action="append", default=[], help="Duck window 'start-end:db', repeatable (e.g. '8.0-20.0:-22').")
+    p_dk.add_argument("--ramp", type=float, default=0.45, help="Smooth duck ramp seconds (default: 0.45).")
+    p_dk.add_argument("--fade-in", type=float, default=0.4, help="Fade-in seconds (default: 0.4).")
+    p_dk.add_argument("--fade-out", type=float, default=1.0, help="Fade-out seconds (default: 1.0).")
+    p_dk.add_argument("--sample-rate", type=int, default=48000, help="Output sample rate (default: 48000).")
+    p_dk.add_argument("--loop", action="store_true", help="Loop source BGM if shorter than --duration.")
+    p_dk.set_defaults(func=cmd_duck_bgm)
+
+    p_ac = sub.add_parser("audit-color", help="Audit luma/saturation across clips and suggest native color offsets.")
+    p_ac.add_argument("inputs", nargs="+", help="Video file(s) or directory.")
+    p_ac.add_argument("--samples", type=int, default=6, help="Frames sampled per clip (default: 6).")
+    p_ac.add_argument("--target-y", type=float, default=0.0, help="Target YAVG reference (0 = auto median across clips).")
+    p_ac.add_argument("--no-recursive", action="store_true")
+    p_ac.set_defaults(func=cmd_audit_color)
+
+    return p
+
+
+def main() -> int:
+    if IS_WIN and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        return _emit({"ok": False, "error": str(exc)}, code=1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -61,6 +61,7 @@
   - 批量防抖：`jianying_ui.py --allow-foreground stabilize --clips "C0019,0537,0538,0539,0540,C0027,C0025,C0028,0542,C0026" --state on`（或 `--clips all --exclude "0092,0093,0094,0095,C0024"`）
   - 批量右侧开关：`jianying_ui.py --allow-foreground toggle-panel --panel audio --group automationdenoiseSwitch --clips "C0024" --state on`
   - 批量直填数值：`jianying_ui.py --allow-foreground set-param --panel audio --slot 1 --value 0.1 --clips "C0024"`（直接双击数字框输入，禁止点 `▲/▼` 箭头）
+  - 导出前预览质检：`jianying_ui.py preview-frames -o preview_qc.png --times "0.5,4.0,8.0,15.0,25.0"`（或 `--count 8` 自动均匀抽点裁切播放器并拼总图，受 Focus-Guard 保护）
 - **原生快捷键优先（macOS / Windows 双平台）**：
   - `Shift+Z`：时间轴全览缩放（`zoom-fit` 优先发此键）
   - `Cmd/Ctrl+A` / `Cmd/Ctrl+点击` / `Shift+点击`：全选 / 离散多选 / 连续区间多选

@@ -46,12 +46,15 @@ jianying-auto/
 ├── install.ps1                  # Windows PowerShell 一键初始化脚本
 ├── LICENSE                      # MIT 协议
 ├── references/
+│   ├── plan-schema.md           # 声明式分镜 plan.json 规范与字段速查（build_from_plan.py）
 │   ├── ui-index.md              # 剪映专业版无障碍控件 ID 速查字典
-│   ├── windows-notes.md         # Windows 10/11 路径、双后端与远程渲染节点说明
+│   ├── windows-notes.md         # Windows 10/11 路径、Mac→Win11 渲染交接与 WinRT OCR 说明
 │   └── macos-pitfalls.md        # 转码、防抖余量、BGM 避让与口播粗剪避坑指南
 └── scripts/
-    ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum）
-    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（15 个子命令，含 Windows WinRT OCR 引擎）
+    ├── media_tools.py           # 零依赖视听分析 CLI（probe / contact-sheet / speech-pauses / detect-beats / duck-bgm / audit-color）
+    ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> pyJianYingDraft 草稿 + 自动 sync-info & validate）
+    ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4）
+    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（16 个子命令，含 preview-frames & Windows WinRT OCR）
     ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
     └── check_env.py             # macOS & Windows 依赖与草稿目录自检脚本
 ```
@@ -98,7 +101,25 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ## 常用命令速查
 
-### 1. 跨平台草稿工具：`scripts/draft_tools.py`
+### 1. 零依赖视听分析与声明式建稿：`scripts/media_tools.py` & `scripts/build_from_plan.py`
+```bash
+# 1) 盘片与抽帧联系表（单镜头抽帧或整目录总览图 + JSON 坐标清单）
+python scripts/media_tools.py probe ./footage/
+python scripts/media_tools.py contact-sheet ./footage/ -o overview.png --cols 4
+
+# 2) 口播/采访自然停顿表 & BGM 真鼓点检测 & 平滑闪避 WAV & 三机位色差体检
+python scripts/media_tools.py speech-pauses interview.mp4
+python scripts/media_tools.py detect-beats bgm.wav
+python scripts/media_tools.py duck-bgm bgm.wav -o bgm_ducked.wav --start 0.24 --duration 30 --duck "12.0-24.0:-22"
+python scripts/media_tools.py audit-color ./footage/
+
+# 3) 声明式 JSON 一键建稿（自动校验路径/枚举/重叠 + sync-info + validate，轻量模型也能稳跑）
+python scripts/build_from_plan.py --schema
+python scripts/build_from_plan.py --plan plan.json --dry-run
+python scripts/build_from_plan.py --plan plan.json
+```
+
+### 2. 跨平台草稿、双机映射与自动质检：`scripts/draft_tools.py`
 ```bash
 # 检索本机 pyJianYingDraft 真实枚举名（拒绝凭空编造）
 python scripts/draft_tools.py search-enum "叠化" --category transition
@@ -109,11 +130,18 @@ python scripts/draft_tools.py sync-info "<草稿名或路径>"
 # 静态验收（校验 JSON、轨道非空、时长 > 0、所有媒体路径存在、同轨 0 重叠）
 python scripts/draft_tools.py validate "<草稿名或路径>"
 
+# Mac 写稿 -> Win11 独显工作站路径映射 / 自包含打包迁移
+python scripts/draft_tools.py remap-paths "<草稿名>" --map "/Volumes/NAS/Media=Z:\Media" --target-os windows --output ./out_win
+python scripts/draft_tools.py pack-draft "<草稿名>" -o ./portable/my_draft --target-root "D:\Render\my_draft" --target-os windows --slim
+
+# 成片自动视听质检（分辨率/帧率/黑帧/静帧/静音段/EBU R128 响度与 True Peak + 可选联系表）
+python scripts/draft_tools.py qc-mp4 ./out/final.mp4 --expected-duration 30 --expected-res 1920x1080 --contact-sheet qc.png --json
+
 # 查看本机剪映草稿列表及加密状态（自动识别 macOS / Windows 默认路径）
 python scripts/draft_tools.py inspect
 ```
 
-### 2. 跨平台零 Token 本地 UI 桥接：`scripts/jianying_ui.py`
+### 3. 跨平台零 Token 本地 UI 桥接：`scripts/jianying_ui.py`
 
 > **Focus-Guard 前台让权哨兵（默认开启）**：仅在明确传入 `--allow-foreground` 时于启动瞬间激活一次剪映；此后每步操作前均实时校验前台归属（macOS 走 `lsappinfo` ~16ms；Windows 本地走 Win32 ~1ms，SSH Session 0 自动回退 `cua-driver` `z_index`）。一旦你切离剪映（例如切回聊天窗口打字），脚本立刻暂停让权并返回退出码 `2`（`"reason": "user_left_foreground"`），绝不强行抢回焦点。所有子命令均返回单条结构化 JSON，并自动清理突发的版本更新/公告浮窗。
 
@@ -126,6 +154,7 @@ python scripts/draft_tools.py inspect
 | `inspect-ui` | 零截图实时扫描顶栏/左区/右区（含输入框槽位）/时间轴/导出弹窗控件 ID | `python scripts/jianying_ui.py inspect-ui --region all` |
 | `zoom-fit` | 一键缩放时间轴至全景（优先发原生 `Shift+Z` 快捷键，失败再回退工具栏按钮） | `python scripts/jianying_ui.py zoom-fit` |
 | `seek` | 播放头精准卡点（按秒数/时间码闭环校准，或按片段起止边缘） | `python scripts/jianying_ui.py seek --to 2.5` / `--clip clip2.mp4 --edge start` |
+| `preview-frames` | 自动跳转关键时间点截取剪映预览画布并拼接视觉质检总图（支持 `--times` 或 `--count` 均分抽点） | `python scripts/jianying_ui.py preview-frames -o preview.png --count 8` |
 | `add-resource` | 全能在线资源库添加（自动翻页 `>>`/`<<`、下载、过滤空名功能弹窗、支持 `--at` / `--at-clip` 卡点） | `python scripts/jianying_ui.py add-resource --tab 音频 --category 音效库 --name "唰" --at 2.5` |
 | `stabilize` | 支持单片段或 `--clips` / `--exclude` 一次性 `Cmd/Ctrl+点击` 批量多选并幂等开启原生 AI 防抖（`--state on\|off\|toggle`） | `python scripts/jianying_ui.py --allow-foreground stabilize --clips all --exclude "0092,C0024" --state on` |
 | `toggle-panel` | 通用右侧属性面板开关与下拉选择（支持 `--panel screen\|audio\|speed\|adjust`、`--clips` 批量多选、PNG 青色复选框幂等防反关；Windows 11.9+ 自动走 WinRT OCR 中文匹配） | `python scripts/jianying_ui.py --allow-foreground toggle-panel --panel audio --clip "C0024" --group automationdenoiseSwitch --state on` |

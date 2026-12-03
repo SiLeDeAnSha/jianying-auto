@@ -13,8 +13,10 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **App & Draft root**: macOS `/Applications/VideoFusion-macOS.app` (`com.lemon.lvpro`) and `~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft` (override via `JIANYING_APP` / `JIANYING_DRAFT_ROOT`); Windows paths in [references/windows-notes.md](references/windows-notes.md).
 - **Media CLI**: `ffmpeg` / `ffprobe` (macOS fallback: `/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg`).
 - **Helper CLIs** (run `<script> --help` for full flags):
-  - `scripts/draft_tools.py`: `sync-info`, `validate`, `inspect`, `search-enum`.
-  - `scripts/jianying_ui.py`: zero-token local UI bridge over `cua-driver` CLI (fall back to `cua-driver` MCP only for unlisted UI surfaces).
+  - `scripts/media_tools.py`: zero-dependency audiovisual analysis (`probe`, `contact-sheet`, `speech-pauses`, `detect-beats`, `duck-bgm`, `audit-color`).
+  - `scripts/build_from_plan.py`: declarative JSON-to-draft builder (`--schema`, `--dry-run`, auto `sync-info` + `validate`).
+  - `scripts/draft_tools.py`: `sync-info`, `validate`, `inspect`, `search-enum`, `remap-paths`, `pack-draft`, `qc-mp4`.
+  - `scripts/jianying_ui.py`: zero-token local UI bridge over `cua-driver` CLI (including `preview-frames`; fall back to `cua-driver` MCP only for unlisted UI surfaces).
 
 ## Guardrails
 
@@ -28,37 +30,38 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 
 ## Workflow
 
-### 1. Probe & plan
-- Probe every input clip with `ffprobe` (`-select_streams v:0`, `stderr=subprocess.DEVNULL`).
+### 1. Probe & analyze
+- Run `scripts/media_tools.py` instead of writing ad-hoc FFmpeg scripts: `probe` for metadata, `contact-sheet` for visual culling, `speech-pauses` for talking-head cut points, `detect-beats` + `duck-bgm` for beat-synced BGM, and `audit-color` for multi-camera exposure/saturation offsets.
 - Verify every transition, filter, effect, font, and animation enum via `draft_tools.py search-enum <keyword> --category <cat>`.
 - Identify capabilities requiring `jianying_ui.py` and disclose any native gaps upfront.
-- **Done when**: all input metadata and enum names are tool-verified, and every native gap is disclosed.
+- **Done when**: all input metadata, cut/beat/color measurements, and enum names are tool-verified, and every native gap is disclosed.
 
 ### 2. Author draft & sync `draft_info.json`
-- Build drafts via `DraftFolder` + `script.append_track(draft.TrackSpec(TrackType.video))` (`pyJianYingDraft 0.3.1`), using integer microseconds `int(round(sec * 1_000_000))` for all timings.
-- Call `VideoSegment.add_transition(...)` **before** `script.add_segment(seg, track)`.
+- **Preferred (declarative)**: write a structured `plan.json` (see [references/plan-schema.md](references/plan-schema.md) or run `build_from_plan.py --schema`) and run `build_from_plan.py --plan plan.json` (deterministic `pyJianYingDraft 0.3.1` generation, auto `add_transition` ordering, auto `sync-info` + `validate`).
+- **Custom Python fallback**: only when custom programmatic generation is required, use `DraftFolder` + `script.append_track(draft.TrackSpec(TrackType.video))`, integer microseconds `int(round(sec * 1_000_000))`, `add_transition(...)` **before** `add_segment(...)`, and run `draft_tools.py sync-info "<draft_dir>"` after `script.save()`.
 - Store preprocessed media in `<task_dir>/assets/` or `<task_dir>/processed/` with absolute paths.
-- Run `draft_tools.py sync-info "<draft_dir>"` after `script.save()` (safe on both platforms; skips encrypted files).
-- **Done when**: script exits 0 and `sync-info` reports `OK`.
+- **Done when**: builder exits 0 with `sync-info` `OK` and `validate` `PASS`.
 
-### 3. Static verify
-- Run `draft_tools.py validate "<draft_dir>"`.
-- **Done when**: `validate` returns `PASS` (valid JSON, non-empty tracks, duration > 0, all media paths exist, 0 same-track overlaps).
+### 3. Static verify & optional cross-machine handoff
+- Confirm `draft_tools.py validate "<draft_dir>"` returns `PASS` (valid JSON, non-empty tracks, duration > 0, all media paths exist, 0 same-track overlaps).
+- **Mac → Windows 11 GPU render (optional)**: use `draft_tools.py remap-paths` (shared NAS/SMB prefix swap) or `draft_tools.py pack-draft --target-root "D:\Render\<name>"` (self-contained portable bundle) so Windows JianYing opens with zero broken media links.
 
-### 4. JianYing UI & export (only when UI-only native features or export are needed)
+### 4. JianYing UI, visual preview & export (only when UI-only native features or export are needed)
 - Read [references/ui-index.md](references/ui-index.md) before invoking `scripts/jianying_ui.py`; confirm resolution, fps, and output directory with the user before exporting.
 - If `jianying_ui.py` exits with code `2` (`user_left_foreground`), stop all UI calls immediately, report what completed vs. remained, and wait for user confirmation before resuming.
+- Use `jianying_ui.py preview-frames -o preview.png` to inspect rendered canvas frames before export, and run `draft_tools.py qc-mp4 "<exported.mp4>" --json` after export to verify duration, resolution, fps, black/frozen frames, silence gaps, and EBU R128 loudness/true-peak.
 - For unlisted UI surfaces, run `jianying_ui.py inspect-ui` first; fall back to `cua-driver` MCP only when needed (and call `end_session` on finish).
-- **Done when**: target UI commands return `"ok": true` (or cleanly pause on user focus switch), and exported MP4 metadata is verified via `ffprobe`.
+- **Done when**: target UI commands return `"ok": true` (or cleanly pause on user focus switch), and `qc-mp4` reports `PASS` (or disclosed `WARN`).
 
 ### 5. Report
-- Deliver: draft name, absolute path, total duration, resolution/fps, track summary, `validate` result, and any native items left manual (with cause and options). Ask whether to open JianYing or proceed to UI/export.
+- Deliver: draft name, absolute path, total duration, resolution/fps, track summary, `validate` / `qc-mp4` result, and any native items left manual (with cause and options). Ask whether to open JianYing or proceed to UI/export.
 
 ## Branch references
 
 Read the matching reference only when the task enters that branch:
+- **Declarative `plan.json` schema & examples (`build_from_plan.py`)**: [references/plan-schema.md](references/plan-schema.md).
 - **UI automation labels, batch CLI examples, shortcuts, VIP table & Focus-Guard contract**: [references/ui-index.md](references/ui-index.md).
-- **Windows 10/11 paths, WinRT OCR fallback, Session 0 Focus-Guard & `JianyingController` export**: [references/windows-notes.md](references/windows-notes.md).
+- **Windows 10/11 paths, Mac→Win11 render handoff, WinRT OCR fallback & Session 0 Focus-Guard**: [references/windows-notes.md](references/windows-notes.md).
 - **Video transcoding, stabilization handles & bundled FFmpeg fallback**: [references/macos-pitfalls.md](references/macos-pitfalls.md).
 - **BGM smooth ducking, `acrossfade` & local JianYing music cache**: [references/macos-pitfalls.md](references/macos-pitfalls.md).
 - **Talking-head / interview auditioning, micro-fades & B-roll cut-covering**: [references/macos-pitfalls.md](references/macos-pitfalls.md).
