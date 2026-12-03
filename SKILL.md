@@ -14,8 +14,10 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **Media CLI**: `ffmpeg` / `ffprobe` (macOS fallback: `/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg`).
 - **Helper CLIs** (run `<script> --help` for full flags):
   - `scripts/media_tools.py`: zero-dependency audiovisual analysis (`probe`, `contact-sheet`, `speech-pauses`, `detect-beats`, `duck-bgm`, `audit-color`).
-  - `scripts/build_from_plan.py`: declarative JSON-to-draft builder (`--schema`, `--dry-run`, auto `sync-info` + `validate`).
-  - `scripts/draft_tools.py`: `sync-info`, `validate`, `inspect`, `search-enum`, `remap-paths`, `pack-draft`, `qc-mp4`.
+  - `scripts/subtitle_tools.py`: local-glossary ASR typo proofreader & single-line anti-wrap splitter/shrinker (`process`, `fix`, `single-line`).
+  - `scripts/build_from_plan.py`: declarative JSON-to-draft builder (`--schema`, `--dry-run`, `--glossary`, `--leaders`, auto `sync-info` + `validate`).
+  - `scripts/plan_tools.py`: single-shot hot-swap & unused alternative clip recommender (`list-shots`, `replace-shot`, `suggest-alternatives`).
+  - `scripts/draft_tools.py`: `sync-info`, `validate`, `inspect`, `search-enum`, `remap-paths`, `pack-draft`, `qc-mp4`, `check-leaders`.
   - `scripts/jianying_ui.py`: zero-token local UI bridge over `cua-driver` CLI (including `preview-frames`; fall back to `cua-driver` MCP only for unlisted UI surfaces).
 
 ## Guardrails
@@ -38,6 +40,8 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 
 ### 2. Author draft & sync `draft_info.json`
 - **Preferred (declarative)**: write a structured `plan.json` (see [references/plan-schema.md](references/plan-schema.md) or run `build_from_plan.py --schema`) and run `build_from_plan.py --plan plan.json` (deterministic `pyJianYingDraft 0.3.1` generation, auto `add_transition` ordering, auto `sync-info` + `validate`).
+- **Editorial guardrails in `plan.json`**: configure `subtitle_rules` (or pass `--glossary`) for local-glossary typo correction & single-line anti-wrap (auto-split/shrink), and `leaders` / `--leaders` for government/conference videos so official protocol ordering and verbatim titles are hard-verified before writing files.
+- **Single-shot revision**: when asked to swap one clip, use `scripts/plan_tools.py suggest-alternatives` + `replace-shot --at <sec> --build` instead of rewriting the whole script.
 - **Custom Python fallback**: only when custom programmatic generation is required, use `DraftFolder` + `script.append_track(draft.TrackSpec(TrackType.video))`, integer microseconds `int(round(sec * 1_000_000))`, `add_transition(...)` **before** `add_segment(...)`, and run `draft_tools.py sync-info "<draft_dir>"` after `script.save()`.
 - Store preprocessed media in `<task_dir>/assets/` or `<task_dir>/processed/` with absolute paths.
 - **Done when**: builder exits 0 with `sync-info` `OK` and `validate` `PASS`.

@@ -877,6 +877,145 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
     return 0 if grade != "FAIL" else 1
 
 
+def _extract_text_material_plain(raw_content: Any) -> str:
+    if not isinstance(raw_content, str):
+        return ""
+    s = raw_content.strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                return obj["text"]
+        except Exception:
+            pass
+    return s
+
+
+def cmd_check_leaders(args: argparse.Namespace) -> int:
+    draft_dir = _resolve_draft_dir(args.draft, Path(args.root).expanduser())
+    roster_path = Path(args.roster).expanduser().resolve()
+    if not roster_path.exists():
+        print(json.dumps({"ok": False, "error": f"Roster file not found: {roster_path}"}, ensure_ascii=False, indent=2))
+        return 1
+
+    loaded = json.loads(roster_path.read_text(encoding="utf-8-sig"))
+    roster_raw = loaded.get("roster") if isinstance(loaded, dict) else loaded
+    if not isinstance(roster_raw, list) or not roster_raw:
+        print(json.dumps({"ok": False, "error": "Roster JSON has no 'roster' list."}, ensure_ascii=False, indent=2))
+        return 1
+
+    roster: list[dict[str, Any]] = []
+    for idx, entry in enumerate(roster_raw):
+        clips: list[str] = []
+        if entry.get("clip"):
+            clips.append(str(entry["clip"]).strip())
+        for c in entry.get("clips") or []:
+            if str(c).strip():
+                clips.append(str(c).strip())
+        roster.append(
+            {
+                "order": int(entry.get("order", idx + 1)),
+                "name": str(entry.get("name") or "").strip(),
+                "title": str(entry.get("title") or "").strip(),
+                "clips": clips,
+            }
+        )
+    roster.sort(key=lambda r: r["order"])
+
+    ok_i, data_i, _ = _is_plaintext_json(draft_dir / "draft_info.json")
+    ok_c, data_c, _ = _is_plaintext_json(draft_dir / "draft_content.json")
+    data = data_i if ok_i else data_c
+    if not isinstance(data, dict):
+        print(json.dumps({"ok": False, "error": f"No readable plaintext draft JSON in {draft_dir}."}, ensure_ascii=False, indent=2))
+        return 2
+
+    materials = data.get("materials") or {}
+    vid_by_id = {m.get("id"): m for m in (materials.get("videos") or []) if isinstance(m, dict) and m.get("id")}
+    txt_by_id = {m.get("id"): _extract_text_material_plain(m.get("content")) for m in (materials.get("texts") or []) if isinstance(m, dict) and m.get("id")}
+
+    appearances: list[tuple[int, dict[str, Any], str]] = []
+    text_hits: list[tuple[int, str, str]] = []
+    for tr in data.get("tracks") or []:
+        t_type = tr.get("type")
+        for seg in tr.get("segments") or []:
+            trange = seg.get("target_timerange") or {}
+            start_us = int(trange.get("start") or 0)
+            mid = seg.get("material_id")
+            if t_type == "video" and mid in vid_by_id:
+                vpath = str(vid_by_id[mid].get("path") or "")
+                vname = Path(vpath).name.lower()
+                for r in roster:
+                    if any(c.lower() in vname or c.lower() == Path(vpath).stem.lower() for c in r["clips"]):
+                        appearances.append((start_us, r, Path(vpath).name))
+                        break
+            elif t_type == "text" and mid in txt_by_id:
+                txt = txt_by_id[mid]
+                if txt:
+                    text_hits.append((start_us, tr.get("name") or "text", txt))
+
+    appearances.sort(key=lambda x: x[0])
+    violations: list[str] = []
+    first_seen: dict[int, float] = {}
+    max_order = -1
+    max_info: tuple[int, dict[str, Any]] | None = None
+
+    for start_us, ldr, fname in appearances:
+        o = ldr["order"]
+        if o not in first_seen:
+            first_seen[o] = round(start_us / 1e6, 3)
+        if o < max_order and max_info is not None:
+            prev_us, prev_ldr = max_info
+            violations.append(
+                f"Order violation: #{o} {ldr['name']} ({fname}) at {start_us/1e6:.3f}s "
+                f"appears AFTER #{prev_ldr['order']} {prev_ldr['name']} at {prev_us/1e6:.3f}s."
+            )
+        elif o > max_order:
+            max_order = o
+            max_info = (start_us, ldr)
+
+    missing = [r for r in roster if r["order"] not in first_seen]
+    if missing and not args.allow_missing:
+        violations.append(
+            "Missing leader(s) from video tracks: " + ", ".join(f"#{r['order']} {r['name']}({r['title']})" for r in missing)
+        )
+
+    title_matches: list[dict[str, Any]] = []
+    for start_us, tname, txt in text_hits:
+        for r in roster:
+            if r["name"] in txt:
+                has_exact = r["title"] in txt
+                title_matches.append(
+                    {"order": r["order"], "name": r["name"], "time_sec": round(start_us / 1e6, 3), "text": txt, "exact_title": has_exact}
+                )
+                if not has_exact and ("\n" in txt or len(txt) <= 45):
+                    violations.append(
+                        f"Title mismatch at {start_us/1e6:.3f}s: found {txt!r}, expected exact title {r['title']!r} for {r['name']}."
+                    )
+
+    payload = {
+        "ok": len(violations) == 0,
+        "draft_dir": str(draft_dir),
+        "roster": str(roster_path),
+        "roster_count": len(roster),
+        "ordered_sequence": [
+            {"order": r["order"], "name": r["name"], "title": r["title"], "first_sec": first_seen[r["order"]]}
+            for r in roster
+            if r["order"] in first_seen
+        ],
+        "title_cards_checked": title_matches,
+        "violations": violations,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Leader Audit [{'PASS' if payload['ok'] else 'FAIL'}]: {draft_dir.name}")
+        for item in payload["ordered_sequence"]:
+            print(f"  #{item['order']} {item['name']} ({item['title']}) @ {item['first_sec']}s")
+        for v in violations:
+            print(f"  ERR: {v}")
+    return 0 if payload["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cross-platform utilities for jianying-auto (macOS & Windows).")
     parser.add_argument("--root", default=str(DEFAULT_DRAFT_ROOT), help="JianyingPro draft root directory.")
@@ -942,6 +1081,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--cs-frames", type=int, default=12, help="Frames in QC contact sheet (default: 12).")
     p_qc.add_argument("--json", action="store_true", help="Print JSON output.")
     p_qc.set_defaults(func=cmd_qc_mp4)
+
+    p_cl = sub.add_parser("check-leaders", help="Audit a plaintext draft against an official leaders.json protocol order & verbatim title roster.")
+    p_cl.add_argument("draft", help="Draft name or path.")
+    p_cl.add_argument("--roster", required=True, help="Path to leaders.json roster file.")
+    p_cl.add_argument("--allow-missing", action="store_true", help="Do not fail if some roster leaders are absent.")
+    p_cl.add_argument("--json", action="store_true", help="Print JSON output.")
+    p_cl.set_defaults(func=cmd_check_leaders)
 
     return parser
 

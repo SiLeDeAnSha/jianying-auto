@@ -318,6 +318,346 @@ def _compute_seg_timing(seg_cfg: dict[str, Any], cursor_s: float, label: str) ->
     return start_s, dur_s
 
 
+def _resolve_aux_file(raw_path: str, plan_dir: Path | None, media_root: Path | None) -> Path:
+    p = Path(raw_path).expanduser()
+    if p.is_absolute():
+        return p.resolve()
+    for base in (plan_dir, media_root, Path.cwd()):
+        if base is not None:
+            cand = (base / p).resolve()
+            if cand.exists():
+                return cand
+    return ((plan_dir or media_root or Path.cwd()) / p).resolve()
+
+
+def _apply_subtitle_rules(
+    tracks_cfg: list[dict[str, Any]],
+    plan: dict[str, Any],
+    *,
+    width: int,
+    height: int,
+    text_styles: dict[str, dict[str, Any]],
+    plan_dir: Path | None,
+    media_root: Path | None,
+    cli_glossaries: list[str] | None = None,
+) -> dict[str, Any] | None:
+    sr = dict(plan.get("subtitle_rules") or {})
+    if not sr and not cli_glossaries:
+        return None
+
+    # Import sibling subtitle_tools.py
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import subtitle_tools
+
+    g_raw = sr.get("glossary")
+    glossary_paths: list[str] = []
+    if isinstance(g_raw, str) and g_raw.strip():
+        glossary_paths.append(str(_resolve_aux_file(g_raw.strip(), plan_dir, media_root)))
+    elif isinstance(g_raw, list):
+        for item in g_raw:
+            if str(item).strip():
+                glossary_paths.append(str(_resolve_aux_file(str(item).strip(), plan_dir, media_root)))
+    for cg in cli_glossaries or []:
+        if str(cg).strip():
+            glossary_paths.append(str(_resolve_aux_file(str(cg).strip(), plan_dir, media_root)))
+
+    default_max = 13.0 if height > width else 18.0
+    max_chars = float(sr.get("max_chars", default_max))
+    single_line_mode = str(sr.get("single_line_mode", "auto"))
+    min_seg_dur = float(sr.get("min_seg_dur", 0.65))
+    min_font_size = float(sr.get("min_font_size", 3.6))
+    strip_trailing_punct = bool(sr.get("strip_trailing_punct", False))
+    auto_fix_near_terms = bool(sr.get("auto_fix_near_terms", False))
+    replacements = sr.get("replacements") or {}
+    terms = sr.get("terms") or []
+    explicit_tracks = [str(x).lower() for x in (sr.get("apply_tracks") or [])]
+
+    agg_report: dict[str, Any] = {
+        "tracks_processed": [],
+        "replacements_applied": 0,
+        "segments_split": 0,
+        "segments_shrunk": 0,
+        "max_chars": max_chars,
+        "single_line_mode": single_line_mode,
+        "changes": [],
+        "near_term_suspects": [],
+    }
+
+    for t_cfg in tracks_cfg:
+        if str(t_cfg.get("type") or "").lower() != "text":
+            continue
+        t_name = str(t_cfg.get("name") or "")
+        t_low = t_name.lower()
+        if explicit_tracks:
+            if t_low not in explicit_tracks:
+                continue
+        else:
+            if not any(kw in t_low for kw in ("subtitle", "caption", "字幕")):
+                continue
+
+        raw_segs = list(t_cfg.get("segments") or [])
+        if not raw_segs:
+            continue
+
+        # Normalize start/duration before passing to subtitle_tools
+        norm_in: list[dict[str, Any]] = []
+        cursor = 0.0
+        for s_idx, rs in enumerate(raw_segs):
+            s_s, d_s = _compute_seg_timing(rs, cursor, f"track[{t_name}].segments[{s_idx}]")
+            cursor = s_s + d_s
+            sc = dict(rs)
+            sc["start"] = s_s
+            sc["duration"] = d_s
+            sc.pop("end", None)
+            # Determine base font size from style preset if not set inline
+            if "size" not in sc and isinstance(sc.get("style"), str) and sc["style"] in text_styles:
+                sc.setdefault("_base_size_hint", text_styles[sc["style"]].get("size", 5.4))
+            norm_in.append(sc)
+
+        base_sz = float(
+            sr.get("base_font_size")
+            or (norm_in[0].get("size") or norm_in[0].get("_base_size_hint") or 5.4)
+        )
+        processed, rep = subtitle_tools.process_subtitles(
+            norm_in,
+            glossary_paths=glossary_paths,
+            replacements=replacements,
+            terms=terms,
+            auto_fix_near_terms=auto_fix_near_terms,
+            single_line_mode=single_line_mode,
+            max_chars=max_chars,
+            min_seg_dur=min_seg_dur,
+            base_font_size=base_sz,
+            min_font_size=min_font_size,
+            strip_trailing_punct=strip_trailing_punct,
+        )
+        for p_seg in processed:
+            p_seg.pop("_base_size_hint", None)
+        t_cfg["segments"] = processed
+        agg_report["tracks_processed"].append(t_name)
+        agg_report["replacements_applied"] += rep["replacements_applied"]
+        agg_report["segments_split"] += rep["segments_split"]
+        agg_report["segments_shrunk"] += rep["segments_shrunk"]
+        for ch in rep["changes"]:
+            agg_report["changes"].append({"track": t_name, **ch})
+        for sp in rep["near_term_suspects"]:
+            agg_report["near_term_suspects"].append({"track": t_name, **sp})
+
+    return agg_report
+
+
+def _validate_and_apply_leaders(
+    resolved_tracks: list[tuple[str, str, list[dict[str, Any]]]],
+    plan: dict[str, Any],
+    *,
+    media_map: dict[str, str],
+    media_root: Path | None,
+    text_styles: dict[str, dict[str, Any]],
+    used_track_names: set[str],
+    plan_dir: Path | None,
+    cli_leaders_file: str | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any] | None:
+    l_cfg: dict[str, Any] = {}
+    leaders_file = cli_leaders_file or plan.get("leaders_file")
+    if leaders_file:
+        lf_path = _resolve_aux_file(str(leaders_file), plan_dir, media_root)
+        if not lf_path.exists():
+            raise FileNotFoundError(f"Leaders roster file not found: {lf_path}")
+        loaded = json.loads(lf_path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, list):
+            l_cfg["roster"] = loaded
+        elif isinstance(loaded, dict):
+            l_cfg.update(loaded)
+    if isinstance(plan.get("leaders"), dict):
+        l_cfg.update(plan["leaders"])
+    elif isinstance(plan.get("leaders"), list):
+        l_cfg["roster"] = plan["leaders"]
+
+    roster_raw = l_cfg.get("roster") or []
+    if not roster_raw:
+        return None
+
+    strict = bool(l_cfg.get("strict", True))
+    require_all = bool(l_cfg.get("require_all_leaders", True))
+    auto_lt = bool(l_cfg.get("auto_lower_thirds", False))
+    lt_track_name = str(l_cfg.get("lower_third_track", "LeaderTitles"))
+    lt_format = str(l_cfg.get("lower_third_format", "{name}\n{title}"))
+    lt_dur = float(l_cfg.get("lower_third_duration", 4.0))
+    lt_offset = float(l_cfg.get("lower_third_offset", 0.3))
+    lt_pos = l_cfg.get("lower_third_pos", [-0.52, -0.68])
+    lt_style = l_cfg.get("lower_third_style")
+
+    # 1. Validate roster integrity
+    roster: list[dict[str, Any]] = []
+    seen_orders: set[int] = set()
+    for idx, entry in enumerate(roster_raw):
+        if not isinstance(entry, dict):
+            raise ValueError(f"leaders.roster[{idx}] must be an object.")
+        order = int(entry.get("order", idx + 1))
+        name = str(entry.get("name") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        if order in seen_orders:
+            raise ValueError(f"Duplicate leader order #{order} in leaders.roster.")
+        if not name or not title:
+            raise ValueError(f"leaders.roster[{idx}] must include non-empty 'name' and 'title'.")
+        seen_orders.add(order)
+        clips: list[str] = []
+        if entry.get("clip"):
+            clips.append(str(entry["clip"]).strip())
+        for c in entry.get("clips") or []:
+            if str(c).strip():
+                clips.append(str(c).strip())
+        roster.append({"order": order, "name": name, "title": title, "clips": clips})
+
+    roster.sort(key=lambda r: r["order"])
+    by_order = {r["order"]: r for r in roster}
+    by_name = {r["name"]: r for r in roster}
+
+    def _match_leader_for_video(seg_cfg: dict[str, Any]) -> dict[str, Any] | None:
+        if seg_cfg.get("leader_order") is not None:
+            o = int(seg_cfg["leader_order"])
+            if o not in by_order:
+                raise ValueError(f"{seg_cfg['_label']}: unknown leader_order #{o}.")
+            return by_order[o]
+        if seg_cfg.get("leader"):
+            nm = str(seg_cfg["leader"]).strip()
+            if nm not in by_name:
+                raise ValueError(f"{seg_cfg['_label']}: unknown leader name {nm!r} (not in roster).")
+            return by_name[nm]
+        src_raw = str(seg_cfg.get("src") or "")
+        src_path = str(_resolve_media_path(src_raw, media_map, media_root))
+        src_name = Path(src_path).name.lower()
+        for r in roster:
+            for c in r["clips"]:
+                if c == src_raw or c.lower() in src_name or c.lower() == Path(src_path).stem.lower():
+                    return r
+        return None
+
+    # 2. Collect all leader video appearances across timeline sorted by start_us
+    appearances: list[tuple[int, int, str, dict[str, Any], dict[str, Any]]] = []
+    for t_type, t_name, norm_segs in resolved_tracks:
+        if t_type != "video":
+            continue
+        for seg_cfg in norm_segs:
+            if seg_cfg.get("allow_reappear") or seg_cfg.get("is_montage"):
+                continue
+            matched = _match_leader_for_video(seg_cfg)
+            if matched is not None:
+                appearances.append((seg_cfg["_start_us"], seg_cfg["_dur_us"], t_name, seg_cfg, matched))
+
+    appearances.sort(key=lambda x: x[0])
+
+    violations: list[str] = []
+    first_seen: dict[int, tuple[int, int]] = {}
+    max_seen_order = -1
+    max_seen_info: tuple[int, dict[str, Any]] | None = None
+
+    for start_us, dur_us, t_name, seg_cfg, ldr in appearances:
+        o = ldr["order"]
+        if o not in first_seen:
+            first_seen[o] = (start_us, dur_us)
+        if o < max_seen_order and max_seen_info is not None:
+            prev_t, prev_ldr = max_seen_info
+            violations.append(
+                f"Leader protocol order violation: #{o} {ldr['name']} ({ldr['title']}) appears at {start_us/1e6:.3f}s "
+                f"AFTER #{prev_ldr['order']} {prev_ldr['name']} ({prev_ldr['title']}) at {prev_t/1e6:.3f}s."
+            )
+        elif o > max_seen_order:
+            max_seen_order = o
+            max_seen_info = (start_us, ldr)
+
+    # 3. Check missing leaders
+    missing_leaders = [r for r in roster if r["order"] not in first_seen]
+    if missing_leaders and require_all:
+        miss_str = ", ".join(f"#{r['order']} {r['name']}({r['title']})" for r in missing_leaders)
+        violations.append(f"Missing required leader(s) on timeline: {miss_str}.")
+    elif missing_leaders and warnings is not None:
+        miss_str = ", ".join(f"#{r['order']} {r['name']}" for r in missing_leaders)
+        warnings.append(f"Leader(s) in roster not present on timeline: {miss_str}.")
+
+    # 4. Check verbatim name + title lock on existing text tracks
+    for t_type, t_name, norm_segs in resolved_tracks:
+        if t_type != "text":
+            continue
+        is_lt_track = t_name.lower() == lt_track_name.lower() or "leader" in t_name.lower() or "人名" in t_name
+        for seg_cfg in norm_segs:
+            if seg_cfg.get("skip_title_check"):
+                continue
+            txt = str(seg_cfg.get("text") or "")
+            for r in roster:
+                if r["name"] in txt:
+                    looks_like_card = is_lt_track or ("\n" in txt and len(txt) <= 45)
+                    if looks_like_card and r["title"] not in txt:
+                        violations.append(
+                            f"Verbatim leader title mismatch on track {t_name!r} at {seg_cfg['_start_us']/1e6:.3f}s: "
+                            f"found {txt!r}, expected exact title {r['title']!r} for {r['name']}."
+                        )
+
+    if violations and strict:
+        raise ValueError(" | ".join(violations))
+    if violations and warnings is not None:
+        warnings.extend(violations)
+
+    # 5. Optional standardized auto lower-thirds track
+    lt_generated = 0
+    if auto_lt and first_seen:
+        if lt_track_name in used_track_names:
+            raise ValueError(f"auto_lower_thirds track name {lt_track_name!r} already exists in plan.tracks.")
+        default_lt_style: dict[str, Any] = {
+            "font": "台北黑体_Bold",
+            "size": 6.2,
+            "bold": True,
+            "color": "#FFFFFF",
+            "align": 0,
+            "border": {"color": "#0A1426", "alpha": 0.9, "width": 18.0},
+            "shadow": {"color": "#000000", "alpha": 0.75, "diffuse": 12.0, "distance": 4.0},
+            "background": {"color": "#0D2447", "style": 1, "alpha": 0.82, "round_radius": 0.18, "height": 0.16, "width": 0.18},
+            "anim_in": "渐显",
+            "anim_out": "渐隐",
+            "anim_dur": 0.25,
+        }
+        lt_segs: list[dict[str, Any]] = []
+        for r in roster:
+            if r["order"] not in first_seen:
+                continue
+            s_us, d_us = first_seen[r["order"]]
+            off_us = min(_to_us(lt_offset), max(0, d_us // 4))
+            card_start = s_us + off_us
+            card_dur = min(_to_us(lt_dur), max(500_000, d_us - off_us))
+            card_txt = lt_format.format(order=r["order"], name=r["name"], title=r["title"])
+            seg_obj: dict[str, Any] = {
+                "text": card_txt,
+                "style": lt_style if (isinstance(lt_style, str) and lt_style in text_styles) else default_lt_style,
+                "pos": lt_pos,
+                "_start_us": card_start,
+                "_dur_us": card_dur,
+                "_label": f"track[{lt_track_name}].leader#{r['order']}",
+            }
+            lt_segs.append(seg_obj)
+            lt_generated += 1
+
+        if lt_segs:
+            used_track_names.add(lt_track_name)
+            resolved_tracks.append(("text", lt_track_name, lt_segs))
+
+    return {
+        "ok": len(violations) == 0,
+        "strict": strict,
+        "roster_count": len(roster),
+        "matched_appearances": len(appearances),
+        "ordered_sequence": [
+            {"order": r["order"], "name": r["name"], "title": r["title"], "first_sec": round(first_seen[r["order"]][0] / 1e6, 3)}
+            for r in roster
+            if r["order"] in first_seen
+        ],
+        "auto_lower_thirds_created": lt_generated,
+        "violations": violations,
+    }
+
+
 def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     try:
         import pyJianYingDraft as draft
@@ -367,6 +707,18 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
 
     if not tracks_cfg:
         raise ValueError("Plan has no tracks defined.")
+
+    plan_dir = Path(args.plan).expanduser().resolve().parent if (getattr(args, "plan", None) and args.plan != "-") else None
+    subtitle_report = _apply_subtitle_rules(
+        tracks_cfg,
+        plan,
+        width=width,
+        height=height,
+        text_styles=text_styles,
+        plan_dir=plan_dir,
+        media_root=media_root,
+        cli_glossaries=getattr(args, "glossary", None),
+    )
 
     warnings: list[str] = []
     mat_cache_video: dict[str, Any] = {}
@@ -432,6 +784,19 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                     f"segment[{i2}] starts at {s2/1e6:.3f}s (overlap {(e1-s2)/1e6:.3f}s)."
                 )
         resolved_tracks.append((t_type, t_name, norm_segs))
+
+    # Government/conference leader protocol order & verbatim title redline enforcement
+    leaders_report = _validate_and_apply_leaders(
+        resolved_tracks,
+        plan,
+        media_map=media_map,
+        media_root=media_root,
+        text_styles=text_styles,
+        used_track_names=used_track_names,
+        plan_dir=plan_dir,
+        cli_leaders_file=getattr(args, "leaders", None),
+        warnings=warnings,
+    )
 
     # Build script (in-memory during dry_run using ScriptFile, or real DraftFolder on build)
     if args.dry_run:
@@ -705,6 +1070,10 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         "filters_count": total_filters,
         "warnings": sorted(set(warnings)),
     }
+    if subtitle_report is not None:
+        result["subtitle_report"] = subtitle_report
+    if leaders_report is not None:
+        result["leaders_report"] = leaders_report
 
     if args.dry_run:
         return result
@@ -746,6 +1115,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Declarative JSON-to-JianYing-Draft builder (pyJianYingDraft 0.3.1).")
     p.add_argument("--plan", help="Path to plan.json (or '-' to read JSON from stdin).")
     p.add_argument("--root", default=str(_default_draft_root()), help="JianyingPro draft root directory.")
+    p.add_argument("--glossary", action="append", default=[], help="Optional extra glossary .txt/.json file for subtitle typo fixing.")
+    p.add_argument("--leaders", help="Optional leaders.json roster file for strict protocol order & title redline validation.")
     p.add_argument("--allow-replace", action="store_true", help="Allow overwriting an existing draft folder.")
     p.add_argument("--dry-run", action="store_true", help="Validate plan, paths, enums, and overlaps without writing files.")
     p.add_argument("--skip-sync", action="store_true", help="Skip automatic draft_tools.py sync-info.")

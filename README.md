@@ -46,14 +46,18 @@ jianying-auto/
 ├── install.ps1                  # Windows PowerShell 一键初始化脚本
 ├── LICENSE                      # MIT 协议
 ├── references/
-│   ├── plan-schema.md           # 声明式分镜 plan.json 规范与字段速查（build_from_plan.py）
+│   ├── plan-schema.md           # 声明式分镜 plan.json 规范（含字幕精修规则 & 领导排序红线）
+│   ├── glossary-example.txt     # 本地专有名词错别字纠错词库示例模板
+│   ├── leaders-example.json     # 政务/会议领导官方排序与规范头衔模板
 │   ├── ui-index.md              # 剪映专业版无障碍控件 ID 速查字典
 │   ├── windows-notes.md         # Windows 10/11 路径、Mac→Win11 渲染交接与 WinRT OCR 说明
 │   └── macos-pitfalls.md        # 转码、防抖余量、BGM 避让与口播粗剪避坑指南
 └── scripts/
     ├── media_tools.py           # 零依赖视听分析 CLI（probe / contact-sheet / speech-pauses / detect-beats / duck-bgm / audit-color）
-    ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> pyJianYingDraft 草稿 + 自动 sync-info & validate）
-    ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4）
+    ├── subtitle_tools.py        # 字幕精修引擎（本地专词库错别字纠错 + 单行字幕防折行自动拆句/缩字）
+    ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> 草稿 + 字幕规则 + 领导排序红线校验 + 自动 sync-info & validate）
+    ├── plan_tools.py            # 单镜局部热替换与未使用备选素材推荐 CLI（list-shots / replace-shot / suggest-alternatives）
+    ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4 / check-leaders）
     ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（16 个子命令，含 preview-frames & Windows WinRT OCR）
     ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
     └── check_env.py             # macOS & Windows 依赖与草稿目录自检脚本
@@ -113,14 +117,24 @@ python scripts/media_tools.py detect-beats bgm.wav
 python scripts/media_tools.py duck-bgm bgm.wav -o bgm_ducked.wav --start 0.24 --duration 30 --duck "12.0-24.0:-22"
 python scripts/media_tools.py audit-color ./footage/
 
-# 3) 声明式 JSON 一键建稿（自动校验路径/枚举/重叠 + sync-info + validate，轻量模型也能稳跑）
+# 3) 字幕精修（专词库自动改错别字 + 强制单行防折行拆句/缩字）
+python scripts/subtitle_tools.py process raw.srt -o clean.srt --glossary references/glossary-example.txt --max-chars 18 --strip-trailing-punct
+
+# 4) 声明式 JSON 一键建稿（支持字幕规则、政务领导排序/头衔红线校验 + 自动 sync-info & validate）
 python scripts/build_from_plan.py --schema
-python scripts/build_from_plan.py --plan plan.json --dry-run
-python scripts/build_from_plan.py --plan plan.json
+python scripts/build_from_plan.py --plan plan.json --glossary glossary.txt --leaders leaders.json --dry-run
+python scripts/build_from_plan.py --plan plan.json --glossary glossary.txt --leaders leaders.json
+
+# 5) 领导打回单镜时：一句命令局部热替换（保原时长/转场/调色/字幕）+ 自动推未使用备选镜头
+python scripts/plan_tools.py list-shots --plan plan.json
+python scripts/plan_tools.py suggest-alternatives --plan plan.json --at 10.0 --pool ./footage --contact-sheet alts.png
+python scripts/plan_tools.py replace-shot --plan plan.json --at 10.0 --new-src ./footage/alt.mp4 -o plan_v2.json --build
 ```
 
 ### 2. 跨平台草稿、双机映射与自动质检：`scripts/draft_tools.py`
 ```bash
+# 政务会议草稿专项审片：核验领导出场顺序与姓名职务红线
+python scripts/draft_tools.py check-leaders "<草稿名或路径>" --roster leaders.json --json
 # 检索本机 pyJianYingDraft 真实枚举名（拒绝凭空编造）
 python scripts/draft_tools.py search-enum "叠化" --category transition
 

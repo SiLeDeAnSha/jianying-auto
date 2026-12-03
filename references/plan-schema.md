@@ -26,6 +26,8 @@ python scripts/build_from_plan.py --plan plan.json
 | `color_profiles` | object | No | Reusable native color presets: `{brightness, contrast, saturation, filter, filter_intensity}`. |
 | `text_styles` | object | No | Reusable text presets: `{font, size, bold, color, align, auto_wrapping, max_line_width, border, shadow, background, anim_in, anim_out, anim_dur}`. |
 | `subtitles_srt` | string \| object | No | Optional `.srt` file auto-converted into a `text` track (`{"path": "sub.srt", "track": "Subtitles", "style": "subtitle", "pos": [0.0, -0.78]}`). |
+| `subtitle_rules` | object | No | Automatic glossary typo fixing + single-line anti-wrap engine (see below). |
+| `leaders` / `leaders_file` | object \| string | No | Government/conference strict leader protocol order & verbatim title lock + auto lower-thirds (see below). |
 | `tracks` | array | Yes | Ordered tracks: `{"type": "video"\|"audio"\|"text", "name": "...", "segments": [...]}`. |
 
 ## Segment Fields by Track Type
@@ -49,3 +51,56 @@ python scripts/build_from_plan.py --plan plan.json
   - `text`, `style` (preset name or inline dict), `pos` (`[tx, ty]`), `clip`, `keyframes`.
   - Colors accept hex strings (`"#FFD54F"`), 0–1 RGB (`[1.0, 0.84, 0.31]`), or 0–255 RGB (`[255, 213, 79]`).
   - Non-whitelist fonts emit a commercial-license warning unless `"allow_commercial_font": true` is explicitly set.
+
+## `subtitle_rules` (Glossary Proofreading + Single-Line Anti-Wrap)
+
+Automatically fixes ASR typos using a local glossary (template: `references/glossary-example.txt`) and prevents captions from wrapping onto 2 lines (auto-defaults to `18` CJK visual chars for landscape, `13` for portrait):
+
+```json
+"subtitle_rules": {
+  "glossary": "glossary.txt",
+  "replacements": {"容县": "荣县"},
+  "terms": ["荣县麻辣鸡", "酸汤鱼"],
+  "auto_fix_near_terms": false,
+  "single_line_mode": "auto",
+  "max_chars": 18,
+  "min_seg_dur": 0.65,
+  "min_font_size": 3.6,
+  "strip_trailing_punct": true,
+  "apply_tracks": ["Subtitles"]
+}
+```
+- `single_line_mode`: `"auto"` (splits long cues at Chinese punctuation/conjunction midpoint when `duration >= min_seg_dur * 2`, otherwise shrinks font `size` proportionally), `"split"`, `"shrink"`, or `"off"`.
+- Can also be run standalone on `.srt` files via `scripts/subtitle_tools.py process input.srt --glossary glossary.txt`.
+
+## `leaders` / `leaders_file` (Government & Conference Protocol Redline)
+
+Enforces strict official protocol ordering and verbatim name/title accuracy (template: `references/leaders-example.json`). Any out-of-order appearance, missing required leader, or altered official title **blocks draft creation** when `"strict": true`:
+
+```json
+"leaders": {
+  "strict": true,
+  "require_all_leaders": true,
+  "auto_lower_thirds": true,
+  "lower_third_track": "LeaderTitles",
+  "lower_third_format": "{name}\n{title}",
+  "lower_third_duration": 4.0,
+  "lower_third_offset": 0.3,
+  "lower_third_pos": [-0.52, -0.68],
+  "roster": [
+    {"order": 1, "name": "张三", "title": "XX县委书记", "clip": "leader_01"},
+    {"order": 2, "name": "李四", "title": "XX县委副书记、县长", "clip": "leader_02"}
+  ]
+}
+```
+- Segments match a leader via `"leader"`, `"leader_order"`, or matching `"clip"` / `"clips"` filename/alias. Set `"allow_reappear": true` on closing montage shots if a leader intentionally reappears in a recap.
+- Existing plaintext drafts can also be audited anytime via `scripts/draft_tools.py check-leaders "<draft>" --roster leaders.json`.
+
+## Single-Shot Hot-Swap (`scripts/plan_tools.py`)
+
+When a reviewer asks to replace one shot without rebuilding the whole plan manually:
+```bash
+python scripts/plan_tools.py list-shots --plan plan.json
+python scripts/plan_tools.py suggest-alternatives --plan plan.json --at 10.0 --pool ./footage --contact-sheet alts.png
+python scripts/plan_tools.py replace-shot --plan plan.json --at 10.0 --new-src ./footage/alt.mp4 -o plan_v2.json --build
+```

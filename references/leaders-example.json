@@ -1,0 +1,30 @@
+{
+  "strict": true,
+  "require_all_leaders": true,
+  "auto_lower_thirds": true,
+  "lower_third_track": "LeaderTitles",
+  "lower_third_format": "{name}\n{title}",
+  "lower_third_duration": 4.0,
+  "lower_third_offset": 0.3,
+  "lower_third_pos": [-0.52, -0.68],
+  "roster": [
+    {
+      "order": 1,
+      "name": "示例领导甲",
+      "title": "XX县委书记",
+      "clip": "leader_01"
+    },
+    {
+      "order": 2,
+      "name": "示例领导乙",
+      "title": "XX县委副书记、县长",
+      "clip": "leader_02"
+    },
+    {
+      "order": 3,
+      "name": "示例领导丙",
+      "title": "XX县委常委、宣传部部长",
+      "clips": ["leader_03a", "leader_03b"]
+    }
+  ]
+}
