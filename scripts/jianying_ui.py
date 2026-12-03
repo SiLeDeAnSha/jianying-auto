@@ -905,24 +905,50 @@ def _open_draft_internal(draft_name: str, wait_sec: float = 25.0) -> dict[str, A
     obs = st.get("observations") or []
     target = next((o for o in obs if o.get("label") == target_label), None)
 
-    # Windows JianYing 11.9+ Qt6Quick fallback: locate draft card via local WinRT OCR & pure-background click
+    # Windows JianYing 11.9+ Qt6Quick fallback: ensure Home window is tall enough to show Local Drafts shelf, then OCR
     if not target and IS_WIN and not obs:
-        st_ocr, ocr_items, _ = _win_ocr_window(pid, home_win["window_id"])
+        hb = home_win.get("bounds") or {}
+        if hb.get("height", 0) < 760:
+            cua_call("set_window_frame", {"pid": pid, "window_id": home_win["window_id"], "x": 80, "y": 40, "width": 1440, "height": 960}, allow_fail=True)
+            time.sleep(0.7)
         clean_req = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "", draft_name).lower()
         prefix = clean_req[:4]
         suffix = clean_req[-4:] if len(clean_req) >= 4 else clean_req
-        local_anc = next((it for it in ocr_items if "本地草稿" in it["text"]), None)
-        min_y = (local_anc["y"] + 40) if local_anc else 300
         cand_ocr = None
-        for it in ocr_items:
-            if it["y"] < min_y:
-                continue
-            t_clean = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "", it["text"]).lower()
-            if not t_clean:
-                continue
-            if clean_req in t_clean or t_clean in clean_req or (prefix and prefix in t_clean) or (suffix and suffix in t_clean):
-                cand_ocr = it
+        ocr_items: list[dict[str, Any]] = []
+        min_y = 200
+        for scroll_pass in range(4):
+            st_ocr, ocr_items, _ = _win_ocr_window(pid, home_win["window_id"])
+            sw = int(st_ocr.get("screenshot_width") or (home_win.get("bounds") or {}).get("width") or 1280)
+            sh = int(st_ocr.get("screenshot_height") or (home_win.get("bounds") or {}).get("height") or 720)
+            local_anc = next((it for it in ocr_items if "本地草稿" in it["text"] or "草稿" == it["text"].strip()), None)
+            min_y = (local_anc["y"] + 30) if local_anc else int(sh * 0.25)
+            for it in ocr_items:
+                if it["y"] < min_y:
+                    continue
+                t_clean = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "", it["text"]).lower()
+                if len(t_clean) < 3:
+                    continue
+                if clean_req in t_clean or t_clean in clean_req or (len(prefix) >= 4 and prefix in t_clean) or (len(suffix) >= 4 and suffix in t_clean):
+                    cand_ocr = it
+                    break
+            if cand_ocr:
                 break
+            if scroll_pass < 3:
+                # Scroll down over right-hand Home pane to reveal the Local Drafts shelf below banners
+                cua_call(
+                    "scroll",
+                    {
+                        "pid": pid,
+                        "window_id": home_win["window_id"],
+                        "x": int(sw * 0.62),
+                        "y": int(sh * 0.68),
+                        "delta_x": 0,
+                        "delta_y": -600,
+                    },
+                    allow_fail=True,
+                )
+                time.sleep(0.65)
         if not cand_ocr:
             vis = [it["text"] for it in ocr_items if it["y"] >= min_y]
             raise UIError(f"Draft {draft_name!r} not found via WinRT OCR on Home screen. Visible OCR text: {vis[:15]}")
@@ -1004,6 +1030,25 @@ def _open_export_dialog(pid: int, ed_win: dict[str, Any]) -> tuple[dict[str, Any
     st = cua_call("get_window_state", {"pid": pid, "window_id": ed_live["window_id"], "tree_format": "elements", "include_screenshot": False})
     ebtn = next((e for e in (st.get("elements") or []) if e.get("label") == "MainWindowTitleBarExportBtn"), None)
     if not ebtn:
+        if IS_WIN:
+            # Windows JianYing 11.9+ Qt6Quick strips UIA children: click top-right cyan "导出" button via WinRT OCR / verified geometry
+            st_ocr, items, _ = _win_ocr_window(pid, ed_live["window_id"])
+            sw = int(st_ocr.get("screenshot_width") or (ed_live.get("bounds") or {}).get("width") or 1920)
+            sh = int(st_ocr.get("screenshot_height") or (ed_live.get("bounds") or {}).get("height") or 1080)
+            exp_ocr = next((it for it in items if "导出" in it["text"] and it["x"] > sw * 0.80 and it["y"] < sh * 0.08), None)
+            cx = (exp_ocr["x"] + exp_ocr["w"] // 2) if exp_ocr else int(sw * 0.918)
+            cy = (exp_ocr["y"] + exp_ocr["h"] // 2) if exp_ocr else int(sh * 0.018)
+            activate_app(pid, settle=0.5)
+            cua_call("click", {"pid": pid, "window_id": ed_live["window_id"], "x": cx, "y": cy, "delivery_mode": "foreground"})
+            sub_deadline = time.time() + 6.0
+            while time.time() < sub_deadline:
+                time.sleep(0.5)
+                cur = classify_windows(pid)
+                if cur["export_window"]:
+                    exp_win = cur["export_window"]
+                    est = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False})
+                    return exp_win, est
+            raise UIError("Export dialog did not appear after clicking Windows top-right 导出 button")
         raise UIError("MainWindowTitleBarExportBtn not found in Editor window")
 
     for mode in ("background", "background", "foreground"):
@@ -3004,7 +3049,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     applied_res = None
     applied_fps = None
-    if args.res:
+    obs_labels = {o.get("label") for o in (exp_state.get("observations") or [])}
+    if args.res and ("ExportSharpnessInput" in obs_labels or not IS_WIN):
         res_target = RES_LABELS[args.res.lower()]
         res_obs = next((o for o in (exp_state.get("observations") or []) if o.get("label") == "ExportSharpnessInput"), None)
         if not res_obs:
@@ -3012,7 +3058,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         applied_res = _select_combobox_popup_option(pid, exp_win, res_obs["frame"], res_target)
         exp_state = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False})
 
-    if args.fps:
+    if args.fps and ("FrameRateInput" in obs_labels or not IS_WIN):
         fps_obs = next((o for o in (exp_state.get("observations") or []) if o.get("label") == "FrameRateInput"), None)
         if not fps_obs:
             raise UIError("FrameRateInput not found in Export dialog")
@@ -3043,6 +3089,95 @@ def cmd_export(args: argparse.Namespace) -> int:
         )
 
     if not ok_btn:
+        if IS_WIN:
+            # Windows JianYing 11.9+ Qt6Quick Export dialog: drive via local WinRT OCR + disk MP4 completion check
+            st_exp, exp_items, _ = _win_ocr_window(pid, exp_win["window_id"])
+            sh_e = int(st_exp.get("screenshot_height") or (exp_win.get("bounds") or {}).get("height") or 1438)
+            sw_e = int(st_exp.get("screenshot_width") or (exp_win.get("bounds") or {}).get("width") or 1278)
+            ok_ocr = next((it for it in exp_items if it["text"].strip() == "导出" and it["y"] > sh_e * 0.85), None)
+            cancel_ocr = next((it for it in exp_items if it["text"].strip() == "取消" and it["y"] > sh_e * 0.85), None)
+            if args.dry_run:
+                if cancel_ocr and not args.keep_open:
+                    cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": cancel_ocr["x"] + cancel_ocr["w"] // 2, "y": cancel_ocr["y"] + cancel_ocr["h"] // 2, "delivery_mode": "foreground"}, allow_fail=True)
+                return _emit({"ok": True, "dry_run": True, "backend": "win_ocr", "dialog_title": exp_win.get("title"), "has_export_ok_btn": bool(ok_ocr)})
+            cx = (ok_ocr["x"] + ok_ocr["w"] // 2) if ok_ocr else int(sw_e * 0.793)
+            cy = (ok_ocr["y"] + ok_ocr["h"] // 2) if ok_ocr else int(sh_e * 0.962)
+            draft_stem = (args.draft or (exp_win.get("title") or "").replace("导出-", "")).strip()
+            home = Path.home()
+            search_dirs = [home / "Videos", home / "Desktop", home / "Documents"]
+            if args.output_dir:
+                search_dirs.append(Path(args.output_dir).expanduser())
+            t0 = time.time()
+            cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": cx, "y": cy, "delivery_mode": "foreground"})
+            found_mp4: Path | None = None
+            done_ocr = False
+            done_polls = 0
+            close_ocr = None
+            deadline = time.time() + args.timeout
+            while time.time() < deadline:
+                time.sleep(1.5)
+                _, cur_items, _ = _win_ocr_window(pid, exp_win["window_id"])
+                texts = [it["text"] for it in cur_items]
+                for sd in search_dirs:
+                    if sd.exists():
+                        cands = sorted(
+                            [p for p in sd.glob("*.mp4") if p.stat().st_mtime >= t0 - 5.0 and p.stat().st_size > 10_000],
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        if draft_stem:
+                            pref = [p for p in cands if draft_stem.lower() in p.name.lower()]
+                            cands = pref or cands
+                        if cands:
+                            found_mp4 = cands[0]
+                            break
+                if any(k in t for t in texts for k in ("关闭", "已导出", "打开文件夹", "继续编辑")):
+                    done_ocr = True
+                    done_polls += 1
+                    close_ocr = next((it for it in cur_items if it["text"].strip() in ("关闭", "取消") and it["y"] > sh_e * 0.80), None)
+                    if found_mp4 and found_mp4.exists():
+                        s1 = found_mp4.stat().st_size
+                        time.sleep(0.8)
+                        if found_mp4.stat().st_size == s1:
+                            break
+                    elif done_polls >= 2:
+                        break
+                elif found_mp4 and found_mp4.exists():
+                    s1 = found_mp4.stat().st_size
+                    time.sleep(1.2)
+                    if found_mp4.stat().st_size == s1:
+                        break
+            elapsed = round(time.time() - t0, 2)
+            if not done_ocr and not (found_mp4 and found_mp4.exists()):
+                raise UIError(f"Windows WinRT OCR export did not complete within {args.timeout}s")
+            final_path = found_mp4
+            if final_path and args.output_dir:
+                out_dir = Path(args.output_dir).expanduser().resolve()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dest = out_dir / final_path.name
+                if dest.resolve() != final_path.resolve():
+                    shutil.move(str(final_path), str(dest))
+                    final_path = dest
+            if args.close_after and close_ocr:
+                cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": close_ocr["x"] + close_ocr["w"] // 2, "y": close_ocr["y"] + close_ocr["h"] // 2, "delivery_mode": "foreground"}, allow_fail=True)
+                time.sleep(0.4)
+            if args.quit_after:
+                stop_jianying()
+            media_info = probe_mp4(final_path) if (final_path and final_path.exists()) else None
+            return _emit(
+                {
+                    "ok": True,
+                    "dry_run": False,
+                    "backend": "win_ocr",
+                    "elapsed_sec": elapsed,
+                    "dialog_title": exp_win.get("title"),
+                    "applied_res": applied_res,
+                    "applied_fps": applied_fps,
+                    "export_done_signal": done_ocr,
+                    "output": media_info,
+                    "quit_after": bool(args.quit_after),
+                }
+            )
         raise UIError("ExportOkBtn not found in Export dialog")
 
     # Remove stale file if overwriting the exact same detected path
@@ -3211,9 +3346,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--tile-width", type=int, default=480, help="Each preview tile width in px (default: 480).")
     p_pf.add_argument("--settle", type=float, default=0.35, help="Seconds to wait after seek before capture (default: 0.35).")
     p_pf.add_argument("--full-window", action="store_true", help="Capture entire Editor window instead of cropping preview canvas.")
-    p_pf.add_argument("--crop-x", type=float, default=0.33, help="Preview canvas crop left ratio (default: 0.33).")
-    p_pf.add_argument("--crop-y", type=float, default=0.06, help="Preview canvas crop top ratio (default: 0.06).")
-    p_pf.add_argument("--crop-w", type=float, default=0.38, help="Preview canvas crop width ratio (default: 0.38).")
+    p_pf.add_argument("--crop-x", type=float, default=0.315, help="Preview canvas crop left ratio (default: 0.315).")
+    p_pf.add_argument("--crop-y", type=float, default=0.065, help="Preview canvas crop top ratio (default: 0.065).")
+    p_pf.add_argument("--crop-w", type=float, default=0.415, help="Preview canvas crop width ratio (default: 0.415).")
     p_pf.add_argument("--crop-h", type=float, default=0.44, help="Preview canvas crop height ratio (default: 0.44).")
     p_pf.add_argument("--keep-frames-dir", help="Optional directory to also save individual captured frames.")
     p_pf.add_argument("--no-labels", action="store_true", help="Skip timestamp label overlays.")
