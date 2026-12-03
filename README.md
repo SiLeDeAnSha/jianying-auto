@@ -51,7 +51,8 @@ jianying-auto/
 │   └── macos-pitfalls.md        # 转码、防抖余量、BGM 避让与口播粗剪避坑指南
 └── scripts/
     ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum）
-    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（15 个子命令）
+    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（15 个子命令，含 Windows WinRT OCR 引擎）
+    ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
     └── check_env.py             # macOS & Windows 依赖与草稿目录自检脚本
 ```
 

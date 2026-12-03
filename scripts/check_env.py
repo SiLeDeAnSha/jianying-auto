@@ -50,7 +50,13 @@ def main() -> int:
     print(f"pymediainfo can_parse: {MediaInfo.can_parse()}")
     print(f"ffmpeg: {shutil.which('ffmpeg')}")
     print(f"ffprobe: {shutil.which('ffprobe')}")
-    print(f"cua-driver: {shutil.which('cua-driver') or shutil.which('cua-driver.exe')}")
+    cua_bin = shutil.which("cua-driver") or shutil.which("cua-driver.exe")
+    if not cua_bin and IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+        cand = Path(local_app) / "Programs/Cua/cua-driver/bin/cua-driver.exe"
+        if cand.exists():
+            cua_bin = str(cand)
+    print(f"cua-driver: {cua_bin}")
     if IS_WIN:
         try:
             import uiautomation  # type: ignore  # noqa: F401

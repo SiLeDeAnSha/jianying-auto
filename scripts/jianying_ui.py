@@ -37,7 +37,16 @@ def _resolve_cua_bin() -> str:
     found = shutil.which("cua-driver") or (shutil.which("cua-driver.exe") if IS_WIN else None)
     if found:
         return found
-    return str(Path.home() / (".local/bin/cua-driver.exe" if IS_WIN else ".local/bin/cua-driver"))
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+        for cand in (
+            Path(local_app) / "Programs/Cua/cua-driver/bin/cua-driver.exe",
+            Path.home() / ".local/bin/cua-driver.exe",
+        ):
+            if cand.exists():
+                return str(cand)
+        return str(Path(local_app) / "Programs/Cua/cua-driver/bin/cua-driver.exe")
+    return str(Path.home() / ".local/bin/cua-driver")
 
 
 def _resolve_jianying_app() -> str:
@@ -163,8 +172,11 @@ def ensure_cua_daemon(timeout: float = 12.0) -> None:
     if subprocess.run([CUA_BIN, "status"], capture_output=True).returncode == 0:
         return
     if IS_WIN:
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen([CUA_BIN, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+        # Prefer `autostart kick` so the daemon runs in the interactive desktop session (Session 1) even when triggered from SSH (Session 0)
+        kick = subprocess.run([CUA_BIN, "autostart", "kick"], capture_output=True)
+        if kick.returncode != 0:
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen([CUA_BIN, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
     else:
         subprocess.run(["open", "-g", CUA_APP], check=True)
     deadline = time.time() + timeout
@@ -181,40 +193,132 @@ def cua_call(tool: str, args: dict[str, Any], *, allow_fail: bool = False) -> di
     payload = dict(args)
     payload["session"] = SESSION
     for attempt in range(3):
-        proc = subprocess.run([CUA_BIN, "call", tool, json.dumps(payload)], capture_output=True, text=True)
-        err_text = (proc.stderr or proc.stdout).strip()
+        proc = subprocess.run(
+            [CUA_BIN, "call", tool, json.dumps(payload)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        err_text = ((proc.stderr or "") or (proc.stdout or "")).strip()
         if proc.returncode != 0 and attempt < 2:
             if "daemon is not running" in err_text.lower():
                 ensure_cua_daemon()
                 continue
             if "session_ended" in err_text and tool != "start_session":
-                subprocess.run([CUA_BIN, "call", "start_session", json.dumps({"session": SESSION})], capture_output=True, text=True)
+                subprocess.run(
+                    [CUA_BIN, "call", "start_session", json.dumps({"session": SESSION})],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
                 _CURSOR_HIDDEN_SESSIONS.discard(SESSION)
                 _hide_agent_cursor_once()
                 continue
         break
     if proc.returncode != 0 and not allow_fail:
         raise UIError(f"cua-driver {tool} failed ({proc.returncode}): {err_text}")
+    stdout_s = (proc.stdout or "").strip()
     try:
-        return json.loads(proc.stdout) if proc.stdout.strip() else {}
+        return json.loads(stdout_s) if stdout_s else {}
     except json.JSONDecodeError:
-        return {"raw": proc.stdout.strip(), "stderr": proc.stderr.strip()}
+        return {"raw": stdout_s, "stderr": (proc.stderr or "").strip()}
+
+
+WIN_OCR_SCRIPT = Path(__file__).resolve().parent / "win_ocr.ps1"
+
+
+def _win_ocr_window(pid: int, wid: int) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    """Capture 1:1 window screenshot locally and run zero-dependency Windows WinRT OCR (0 LLM tokens)."""
+    shot = os.path.join(tempfile.gettempdir(), f"jianying_win_ocr_{wid}.png")
+    st = cua_call(
+        "get_window_state",
+        {
+            "pid": pid,
+            "window_id": wid,
+            "tree_format": "elements",
+            "include_screenshot": True,
+            "max_image_dimension": 0,
+            "screenshot_out_file": shot,
+        },
+        allow_fail=True,
+    )
+    if not WIN_OCR_SCRIPT.exists() or not Path(shot).exists():
+        return st, [], shot
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(WIN_OCR_SCRIPT), shot],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return st, [], shot
+    try:
+        parsed = json.loads(raw)
+        items = parsed if isinstance(parsed, list) else [parsed]
+        return st, [x for x in items if isinstance(x, dict) and x.get("text")], shot
+    except json.JSONDecodeError:
+        return st, [], shot
+
+
+def _find_rightmost_cyan_button(img_path: str, x_min_r: float, x_max_r: float, y_min_r: float, y_max_r: float) -> tuple[int, int] | None:
+    """Locate JianYing's signature cyan button (Export) by rightmost contiguous cyan pixel run."""
+    try:
+        from PIL import Image
+        import numpy as np
+    except ImportError:
+        return None
+    if not Path(img_path).exists():
+        return None
+    arr = np.asarray(Image.open(img_path).convert("RGB"))
+    h, w, _ = arr.shape
+    x0, x1 = int(w * x_min_r), int(w * x_max_r)
+    y0, y1 = int(h * y_min_r), int(h * y_max_r)
+    roi = arr[y0:y1, x0:x1]
+    mask = (roi[:, :, 0] < 80) & (roi[:, :, 1] > 170) & (roi[:, :, 2] > 175)
+    active = np.where(mask.sum(axis=0) >= 6)[0]
+    if len(active) < 10:
+        return None
+    splits = np.where(np.diff(active) > 6)[0] + 1
+    runs = np.split(active, splits)
+    valid = [r for r in runs if (r[-1] - r[0]) >= 25] or [max(runs, key=len)]
+    r = valid[-1]
+    ys, xs = np.where(mask[:, r[0]:r[-1] + 1])
+    if len(xs) < 40:
+        return None
+    return (int(x0 + r[0] + xs.mean()), int(y0 + ys.mean()))
 
 
 def get_main_pid() -> int | None:
     if IS_WIN:
-        # Prefer the JianyingPro.exe instance with an active MainWindowHandle or largest working set
+        # Prefer the JianyingPro.exe PID that owns a real visible "剪映专业版" window in Session 1
+        if Path(CUA_BIN).exists() or shutil.which(CUA_BIN):
+            try:
+                lw = cua_call("list_windows", {}, allow_fail=True)
+                jy_wins = [
+                    w for w in (lw.get("windows") or [])
+                    if (w.get("title") or "") == "剪映专业版"
+                    or (w.get("app_name") or "").lower() == "jianyingpro.exe"
+                ]
+                jy_wins.sort(key=lambda x: ((x.get("title") == "剪映专业版"), (x.get("bounds") or {}).get("width", 0)), reverse=True)
+                if jy_wins and jy_wins[0].get("pid"):
+                    return int(jy_wins[0]["pid"])
+            except Exception:
+                pass
         ps_cmd = (
             "Get-Process -Name JianyingPro -ErrorAction SilentlyContinue | "
             "Sort-Object @{e={$_.MainWindowHandle -ne 0};Descending=$true}, WS -Descending | "
             "Select-Object -First 1 -ExpandProperty Id"
         )
-        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
-        out = proc.stdout.strip()
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        out = (proc.stdout or "").strip()
         if out.isdigit():
             return int(out)
-        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq JianyingPro.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True)
-        for row in csv.reader(io.StringIO(tl.stdout)):
+        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq JianyingPro.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        for row in csv.reader(io.StringIO(tl.stdout or "")):
             if len(row) >= 2 and row[1].strip().isdigit():
                 return int(row[1].strip())
         return None
@@ -266,6 +370,21 @@ def classify_windows(pid: int) -> dict[str, Any]:
                 for lbl in obs_labels
                 if lbl.startswith("HomePageDraftTitle:")
             ]
+        elif IS_WIN and not obs_labels and (w.get("bounds") or {}).get("width", 0) >= 600:
+            # Windows JianYing 11.9+ Qt6Quick strips UIA children; classify cleanly via local WinRT OCR
+            _, ocr_items, _ = _win_ocr_window(pid, w["window_id"])
+            joined = " ".join(it["text"] for it in ocr_items)
+            if any(k in joined for k in ("本地草稿", "开始创作", "发现更多")):
+                home_win = w
+                local_anchor = next((it for it in ocr_items if "本地草稿" in it["text"]), None)
+                if local_anchor:
+                    drafts_visible = [
+                        it["text"] for it in ocr_items
+                        if it["y"] > local_anchor["y"] + 40 and it["x"] >= local_anchor["x"] - 30
+                        and not any(s in it["text"] for s in ("M", "00：", "00:"))
+                    ][:20]
+            elif any(k in joined for k in ("播放器", "时间线", "音频", "音頻", "特效", "转场", "草稿名称")):
+                editor_win = w
 
     # Off-Space editor windows may have an empty AX tree before activation; identify by size + distinct window_id
     if not editor_win:
@@ -416,8 +535,11 @@ def launch_and_wait_home(wait_sec: float = 25.0) -> dict[str, Any]:
         if IS_WIN:
             if not Path(JIANYING_APP).exists():
                 raise UIError(f"JianyingPro.exe not found at {JIANYING_APP!r}. Install JianyingPro or set JIANYING_APP.")
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            subprocess.Popen([JIANYING_APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+            # Prefer cua-driver launch_app so JianyingPro starts inside Session 1 interactive desktop even when invoked from SSH
+            lr = cua_call("launch_app", {"path": JIANYING_APP}, allow_fail=True)
+            if lr.get("status") == "refused" or lr.get("refusal"):
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                subprocess.Popen([JIANYING_APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
         else:
             last_err = None
             for _ in range(3):
@@ -577,6 +699,55 @@ def _open_draft_internal(draft_name: str, wait_sec: float = 25.0) -> dict[str, A
     target_label = f"HomePageDraftTitle:{draft_name}"
     obs = st.get("observations") or []
     target = next((o for o in obs if o.get("label") == target_label), None)
+
+    # Windows JianYing 11.9+ Qt6Quick fallback: locate draft card via local WinRT OCR & pure-background click
+    if not target and IS_WIN and not obs:
+        st_ocr, ocr_items, _ = _win_ocr_window(pid, home_win["window_id"])
+        clean_req = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "", draft_name).lower()
+        prefix = clean_req[:4]
+        suffix = clean_req[-4:] if len(clean_req) >= 4 else clean_req
+        local_anc = next((it for it in ocr_items if "本地草稿" in it["text"]), None)
+        min_y = (local_anc["y"] + 40) if local_anc else 300
+        cand_ocr = None
+        for it in ocr_items:
+            if it["y"] < min_y:
+                continue
+            t_clean = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "", it["text"]).lower()
+            if not t_clean:
+                continue
+            if clean_req in t_clean or t_clean in clean_req or (prefix and prefix in t_clean) or (suffix and suffix in t_clean):
+                cand_ocr = it
+                break
+        if not cand_ocr:
+            vis = [it["text"] for it in ocr_items if it["y"] >= min_y]
+            raise UIError(f"Draft {draft_name!r} not found via WinRT OCR on Home screen. Visible OCR text: {vis[:15]}")
+        cx = cand_ocr["x"] + max(cand_ocr["w"] // 2, 25)
+        cy = max(cand_ocr["y"] - 80, 10)
+        for attempt_idx, mode in enumerate(("background", "foreground")):
+            if mode == "foreground" and not ALLOW_FOREGROUND:
+                break
+            cua_call("click", {"pid": pid, "window_id": home_win["window_id"], "x": cx, "y": cy, "delivery_mode": mode}, allow_fail=True)
+            sub_deadline = time.time() + 6.0
+            while time.time() < sub_deadline:
+                time.sleep(0.8)
+                wins_poll = list_jianying_windows(pid)
+                ed_cand = next(
+                    (w for w in wins_poll if w["window_id"] != home_wid and w.get("title") == "剪映专业版" and (w.get("bounds") or {}).get("width", 0) >= 800),
+                    None,
+                )
+                if ed_cand:
+                    time.sleep(1.5)
+                    return {
+                        "ok": True,
+                        "pid": pid,
+                        "draft": draft_name,
+                        "editor_window_id": ed_cand["window_id"],
+                        "stage": "editor",
+                        "attempt": attempt_idx + 1,
+                        "mode": f"win_ocr_{mode}",
+                    }
+        raise UIError(f"Editor window did not appear after WinRT OCR click on {cand_ocr['text']!r}")
+
     if not target:
         visible = [o["label"][len("HomePageDraftTitle:"):] for o in obs if (o.get("label") or "").startswith("HomePageDraftTitle:")]
         raise UIError(f"Draft {draft_name!r} not found on Home screen. Visible drafts: {visible}. Run `restart` if newly created.")
@@ -1561,6 +1732,25 @@ def cmd_inspect_ui(args: argparse.Namespace) -> int:
         obs = st.get("observations") or []
         els = st.get("elements") or []
         right_x = bounds["x"] + bounds["width"] - 360
+
+        if IS_WIN and not obs:
+            st_ocr, ocr_items, shot_path = _win_ocr_window(pid, ew["window_id"])
+            sw = float(st_ocr.get("screenshot_width") or bounds["width"] or 1920)
+            sh = float(st_ocr.get("screenshot_height") or bounds["height"] or 1080)
+            out["engine"] = "winrt_ocr"
+            out["screenshot_size"] = [int(sw), int(sh)]
+            if args.region in ("all", "top"):
+                out["top_tabs"] = [it for it in ocr_items if it["y"] < sh * 0.08 and _match(it["text"])]
+                cbtn = _find_rightmost_cyan_button(shot_path, 0.80, 0.98, 0.0, 0.06)
+                if cbtn:
+                    out["export_button_px"] = {"x": cbtn[0], "y": cbtn[1]}
+            if args.region in ("all", "left"):
+                out["left_panel"] = [it for it in ocr_items if sh * 0.08 <= it["y"] < sh * 0.56 and it["x"] < sw * 0.52 and _match(it["text"])][:50]
+            if args.region in ("all", "right"):
+                out["right_panel"] = [it for it in ocr_items if sh * 0.03 <= it["y"] < sh * 0.58 and it["x"] >= sw * 0.76 and _match(it["text"])][:50]
+            if args.region in ("all", "timeline"):
+                out["timeline"] = [it for it in ocr_items if it["y"] >= sh * 0.56 and _match(it["text"])][:50]
+            return _emit(out)
 
         if args.region in ("all", "top"):
             out["top_tabs"] = [o["label"] for o in obs if (o.get("label") or "").startswith("root_") and _match(o["label"])]
