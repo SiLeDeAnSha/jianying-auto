@@ -13,7 +13,8 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **App & Draft root**: macOS `/Applications/VideoFusion-macOS.app` (`com.lemon.lvpro`) and `~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft` (override via `JIANYING_APP` / `JIANYING_DRAFT_ROOT`); Windows paths in [references/windows-notes.md](references/windows-notes.md).
 - **Media CLI**: `ffmpeg` / `ffprobe` (macOS fallback: `/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg`).
 - **Helper CLIs** (run `<script> --help` for full flags):
-  - `scripts/media_tools.py`: zero-dependency audiovisual analysis (`probe`, `contact-sheet`, `speech-pauses`, `detect-beats`, `duck-bgm`, `audit-color`).
+  - `scripts/media_tools.py`: zero-dependency audiovisual analysis (`probe`, `contact-sheet`, `speech-pauses`, `detect-beats`, `duck-bgm`, `audit-color`, `dissect-ref`, `pick-cover`).
+  - `scripts/catalog_tools.py`: semantic footage catalog, narration-to-shot matching & Markdown Footage Gap Report (`init`, `annotate`, `match`).
   - `scripts/subtitle_tools.py`: local-glossary ASR typo proofreader & single-line anti-wrap splitter/shrinker (`process`, `fix`, `single-line`).
   - `scripts/build_from_plan.py`: declarative JSON-to-draft builder (`--schema`, `--dry-run`, `--glossary`, `--leaders`, auto `sync-info` + `validate`).
   - `scripts/plan_tools.py`: single-shot hot-swap & unused alternative clip recommender (`list-shots`, `replace-shot`, `suggest-alternatives`).
@@ -33,10 +34,11 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 ## Workflow
 
 ### 1. Probe & analyze
-- Run `scripts/media_tools.py` instead of writing ad-hoc FFmpeg scripts: `probe` for metadata, `contact-sheet` for visual culling, `speech-pauses` for talking-head cut points, `detect-beats` + `duck-bgm` for beat-synced BGM, and `audit-color` for multi-camera exposure/saturation offsets.
+- Run `scripts/media_tools.py` instead of writing ad-hoc FFmpeg scripts: `probe` for metadata, `contact-sheet` for visual culling, `speech-pauses` for talking-head cut points, `detect-beats` + `duck-bgm` for beat-synced BGM, `audit-color` for multi-camera exposure/saturation offsets, and `dissect-ref` when replicating an exemplar reference video's pacing.
+- For large footage pools or script-driven B-roll assembly, run `scripts/catalog_tools.py init` → `annotate` → `match --gap-report gaps.md` to match shots semantically and immediately surface any missing footage requirements instead of stuffing unrelated clips.
 - Verify every transition, filter, effect, font, and animation enum via `draft_tools.py search-enum <keyword> --category <cat>`.
 - Identify capabilities requiring `jianying_ui.py` and disclose any native gaps upfront.
-- **Done when**: all input metadata, cut/beat/color measurements, and enum names are tool-verified, and every native gap is disclosed.
+- **Done when**: all input metadata, cut/beat/color measurements, footage gaps, and enum names are tool-verified, and every native gap is disclosed.
 
 ### 2. Author draft & sync `draft_info.json`
 - **Preferred (declarative)**: write a structured `plan.json` (see [references/plan-schema.md](references/plan-schema.md) or run `build_from_plan.py --schema`) and run `build_from_plan.py --plan plan.json` (deterministic `pyJianYingDraft 0.3.1` generation, auto `add_transition` ordering, auto `sync-info` + `validate`).
@@ -58,12 +60,13 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **Done when**: target UI commands return `"ok": true` (or cleanly pause on user focus switch), and `qc-mp4` reports `PASS` (or disclosed `WARN`).
 
 ### 5. Report
-- Deliver: draft name, absolute path, total duration, resolution/fps, track summary, `validate` / `qc-mp4` result, and any native items left manual (with cause and options). Ask whether to open JianYing or proceed to UI/export.
+- Deliver: draft name, absolute path, total duration, resolution/fps, track summary, `validate` / `qc-mp4` result, any footage gaps (`gaps.md`) or native items left manual, and (for social publishing) optional cover picks (`media_tools.py pick-cover`) + 3–5 cover title options per [references/title-examples.md](references/title-examples.md). Ask whether to open JianYing or proceed to UI/export.
 
 ## Branch references
 
 Read the matching reference only when the task enters that branch:
-- **Declarative `plan.json` schema & examples (`build_from_plan.py`)**: [references/plan-schema.md](references/plan-schema.md).
+- **Declarative `plan.json` schema, subtitle rules & leader protocol redline (`build_from_plan.py`)**: [references/plan-schema.md](references/plan-schema.md).
+- **Cover title archetypes, Douyin safe-zone guidelines & team hit examples**: [references/title-examples.md](references/title-examples.md).
 - **UI automation labels, batch CLI examples, shortcuts, VIP table & Focus-Guard contract**: [references/ui-index.md](references/ui-index.md).
 - **Windows 10/11 paths, Mac→Win11 render handoff, WinRT OCR fallback & Session 0 Focus-Guard**: [references/windows-notes.md](references/windows-notes.md).
 - **Video transcoding, stabilization handles & bundled FFmpeg fallback**: [references/macos-pitfalls.md](references/macos-pitfalls.md).

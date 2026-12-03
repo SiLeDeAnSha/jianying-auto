@@ -846,6 +846,485 @@ def cmd_audit_color(args: argparse.Namespace) -> int:
     )
 
 
+def _find_cjk_font_path() -> str | None:
+    cands = (
+        [
+            "C:/Windows/Fonts/msyhbd.ttc",
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/simhei.ttf",
+        ]
+        if IS_WIN
+        else [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ]
+    )
+    for c in cands:
+        if Path(c).exists():
+            return c
+    return None
+
+
+def cmd_dissect_ref(args: argparse.Namespace) -> int:
+    """Dissect a reference video into a reusable pacing & shot-structure blueprint (scenedetect + beats + contact sheet)."""
+    ffmpeg_bin = _find_binary("ffmpeg")
+    ffprobe_bin = _find_binary("ffprobe")
+    ref_path = Path(args.input).expanduser().resolve()
+    if not ref_path.exists():
+        return _emit({"ok": False, "error": f"Reference video not found: {ref_path}"}, code=1)
+
+    meta = probe_file(ref_path, ffprobe_bin)
+    dur = float(meta.get("duration_sec") or 0.0)
+    if dur <= 0:
+        return _emit({"ok": False, "error": f"Cannot probe duration of {ref_path}"}, code=1)
+
+    # 1. FFmpeg scene-cut detection
+    sc_cmd = [
+        ffmpeg_bin,
+        "-v",
+        "info",
+        "-i",
+        str(ref_path),
+        "-an",
+        "-vf",
+        f"scale=320:-2,select='gt(scene,{args.scene_threshold:.3f})',showinfo",
+        "-f",
+        "null",
+        "-",
+    ]
+    sc_proc = subprocess.run(sc_cmd, capture_output=True, text=True)
+    raw_cuts: list[float] = []
+    for m in re.finditer(r"pts_time:([0-9.]+)", sc_proc.stderr or ""):
+        t = float(m.group(1))
+        if 0.05 < t < dur - 0.05:
+            raw_cuts.append(round(t, 3))
+
+    # Merge cuts closer than min_shot_sec
+    cuts: list[float] = [0.0]
+    for t in sorted(raw_cuts):
+        if t - cuts[-1] >= args.min_shot_sec and (dur - t) >= args.min_shot_sec:
+            cuts.append(t)
+    cuts.append(round(dur, 3))
+
+    shots: list[dict[str, Any]] = []
+    for idx, (s, e) in enumerate(zip(cuts, cuts[1:])):
+        sd = round(e - s, 3)
+        mid_ratio = ((s + e) / 2.0) / max(dur, 0.01)
+        role = "hook" if mid_ratio < 0.20 else ("outro" if mid_ratio > 0.80 else "body")
+        shots.append(
+            {
+                "index": idx,
+                "start_sec": round(s, 3),
+                "end_sec": round(e, 3),
+                "duration_sec": sd,
+                "mid_sec": round((s + e) / 2.0, 3),
+                "role": role,
+            }
+        )
+
+    durs = [sh["duration_sec"] for sh in shots]
+    avg_shot = round(statistics.mean(durs), 2)
+    med_shot = round(statistics.median(durs), 2)
+    cpm = round(len(shots) / (dur / 60.0), 1)
+    pacing_profile = (
+        "fast_montage" if avg_shot <= 1.8 else ("medium_dynamic" if avg_shot <= 3.6 else "narrative_steady")
+    )
+
+    def _avg_role(rname: str) -> float:
+        vals = [sh["duration_sec"] for sh in shots if sh["role"] == rname]
+        return round(statistics.mean(vals), 2) if vals else avg_shot
+
+    # 2. Optional reference audio beat analysis
+    audio_rhythm: dict[str, Any] = {}
+    if meta.get("has_audio") and not args.skip_beats:
+        try:
+            bt_proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "detect-beats", str(ref_path), "--max-sec", str(min(90.0, dur))],
+                capture_output=True,
+                text=True,
+            )
+            if bt_proc.returncode == 0:
+                bt = json.loads(bt_proc.stdout)
+                audio_rhythm = {
+                    "bpm": bt.get("bpm"),
+                    "beat_interval_sec": bt.get("beat_interval_sec"),
+                    "first_beat_sec": bt.get("first_beat_sec"),
+                    "energy_drops": bt.get("energy_drops", [])[:6],
+                }
+        except Exception:
+            pass
+
+    # 3. Optional shot-progression contact sheet (midpoint frame of each detected shot)
+    cs_out = None
+    if args.contact_sheet:
+        cs_path = Path(args.contact_sheet).expanduser().resolve()
+        cs_path.parent.mkdir(parents=True, exist_ok=True)
+        cols = max(1, args.cols)
+        tile_w = 320
+        tile_h = 180 if (meta.get("width", 16) >= meta.get("height", 9)) else 568
+        chosen_shots = shots[: args.max_shots]
+        with tempfile.TemporaryDirectory(prefix="jy_ref_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            labels: list[str] = []
+            extracted = 0
+            for sh in chosen_shots:
+                fp = tmp / f"s_{extracted:04d}.png"
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{sh['mid_sec']:.3f}",
+                    "-i",
+                    str(ref_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black",
+                    str(fp),
+                ]
+                if subprocess.run(cmd, capture_output=True).returncode == 0 and fp.exists():
+                    extracted += 1
+                    labels.append(f"#{sh['index'] + 1} {sh['duration_sec']:.1f}s ({sh['role']})")
+            if extracted > 0:
+                rows = math.ceil(extracted / cols)
+                t_proc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-v",
+                        "error",
+                        "-framerate",
+                        "1",
+                        "-i",
+                        str(tmp / "s_%04d.png"),
+                        "-vf",
+                        f"tile={cols}x{rows}:padding=2:color=black",
+                        "-frames:v",
+                        "1",
+                        str(cs_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if t_proc.returncode == 0 and cs_path.exists():
+                    _overlay_labels_pillow(cs_path, labels, cols, tile_w + 2, tile_h + 2)
+                    cs_out = str(cs_path)
+
+    template = {
+        "ok": True,
+        "reference_file": str(ref_path),
+        "duration_sec": dur,
+        "resolution": f"{meta.get('width', 0)}x{meta.get('height', 0)}",
+        "orientation": "landscape" if (meta.get("width", 0) >= meta.get("height", 0)) else "portrait",
+        "fps": meta.get("fps", 0.0),
+        "scene_threshold": args.scene_threshold,
+        "shot_count": len(shots),
+        "cuts_per_minute": cpm,
+        "pacing_profile": pacing_profile,
+        "shot_duration_stats": {
+            "avg_sec": avg_shot,
+            "median_sec": med_shot,
+            "min_sec": min(durs),
+            "max_sec": max(durs),
+        },
+        "act_pacing": {
+            "hook_avg_sec": _avg_role("hook"),
+            "body_avg_sec": _avg_role("body"),
+            "outro_avg_sec": _avg_role("outro"),
+        },
+        "audio_rhythm": audio_rhythm,
+        "contact_sheet": cs_out,
+        "shots": shots,
+    }
+    if args.output:
+        op = Path(args.output).expanduser().resolve()
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
+        template["template_file"] = str(op)
+
+    return _emit(template)
+
+
+def _score_frame_pil(img_path: Path) -> dict[str, float]:
+    from PIL import Image
+
+    im = Image.open(img_path).convert("RGB")
+    small = im.resize((240, max(120, int(240 * im.height / max(1, im.width)))))
+    w, h = small.size
+    px = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
+
+    luma = [0.299 * r + 0.587 * g + 0.114 * b for r, g, b in px]
+    mean_y = sum(luma) / max(1, len(luma))
+    sat = [(max(r, g, b) - min(r, g, b)) for r, g, b in px]
+    mean_sat = sum(sat) / max(1, len(sat))
+
+    # Edge-gradient sharpness (horizontal + vertical finite difference)
+    grad_acc = 0.0
+    count = 0
+    for y in range(h - 1):
+        row_off = y * w
+        next_off = (y + 1) * w
+        for x in range(w - 1):
+            c = luma[row_off + x]
+            gx = abs(luma[row_off + x + 1] - c)
+            gy = abs(luma[next_off + x] - c)
+            grad_acc += gx + gy
+            count += 1
+    sharpness = grad_acc / max(1, count)
+
+    # Exposure score peaks around luma 128; heavily penalizes near-black (<45) or blown-out (>225)
+    exp_score = max(0.0, 1.0 - abs(mean_y - 128.0) / 110.0)
+    if mean_y < 45.0 or mean_y > 225.0:
+        exp_score *= 0.2
+    sat_score = min(1.0, mean_sat / 90.0)
+    sharp_score = min(1.0, sharpness / 32.0)
+
+    total = round((0.55 * sharp_score + 0.30 * exp_score + 0.15 * sat_score) * 100.0, 2)
+    return {
+        "score": total,
+        "sharpness": round(sharpness, 2),
+        "luma_avg": round(mean_y, 1),
+        "sat_avg": round(mean_sat, 1),
+    }
+
+
+def _render_douyin_cover_sheet(
+    picks: list[dict[str, Any]],
+    out_path: Path,
+    *,
+    aspect: str,
+    title: str | None,
+    subtitle: str | None,
+) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+
+    if aspect == "9:16":
+        cw, ch = 360, 640
+    elif aspect == "3:4":
+        cw, ch = 360, 480
+    else:
+        cw, ch = 480, 270
+
+    gap = 18
+    pad = 24
+    cols = len(picks)
+    sheet_w = pad * 2 + cols * cw + max(0, cols - 1) * gap
+    sheet_h = pad * 2 + ch + 46
+    canvas = Image.new("RGB", (sheet_w, sheet_h), (24, 26, 32))
+    draw_root = ImageDraw.Draw(canvas)
+
+    font_path = _find_cjk_font_path()
+    try:
+        f_title = ImageFont.truetype(font_path, 34 if aspect != "16:9" else 30) if font_path else ImageFont.load_default()
+        f_sub = ImageFont.truetype(font_path, 20) if font_path else ImageFont.load_default()
+        f_meta = ImageFont.truetype(font_path, 16) if font_path else ImageFont.load_default()
+    except Exception:
+        f_title = f_sub = f_meta = ImageFont.load_default()
+
+    for idx, pk in enumerate(picks):
+        im = Image.open(pk["_tmp_path"]).convert("RGB")
+        # Center-crop to target aspect ratio
+        target_ratio = cw / ch
+        src_ratio = im.width / max(1, im.height)
+        if src_ratio > target_ratio:
+            new_w = int(round(im.height * target_ratio))
+            x0 = (im.width - new_w) // 2
+            cropped = im.crop((x0, 0, x0 + new_w, im.height))
+        else:
+            new_h = int(round(im.width / target_ratio))
+            y0 = (im.height - new_h) // 2
+            cropped = im.crop((0, y0, im.width, y0 + new_h))
+        tile = cropped.resize((cw, ch), Image.Resampling.LANCZOS).convert("RGBA")
+        ov = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+
+        if aspect == "9:16":
+            # Douyin 9:16 UI danger zones (top search, right buttons, bottom caption)
+            top_h = int(ch * 0.12)
+            bot_h = int(ch * 0.22)
+            right_w = int(cw * 0.16)
+            d.rectangle([0, 0, cw, top_h], fill=(220, 38, 38, 65))
+            d.rectangle([0, ch - bot_h, cw, ch], fill=(220, 38, 38, 75))
+            d.rectangle([cw - right_w, top_h, cw, ch - bot_h], fill=(220, 38, 38, 55))
+            # 3:4 profile grid crop box centered vertically
+            box_h = int(cw * 4 / 3)
+            box_y0 = (ch - box_h) // 2
+            d.rectangle([2, box_y0, cw - 3, box_y0 + box_h], outline=(251, 191, 36, 235), width=3)
+            d.text((8, box_y0 + 6), "3:4 主页封面区", fill=(251, 191, 36, 245), font=f_meta)
+        elif aspect == "3:4":
+            # Safe title padding frame
+            d.rectangle([16, int(ch * 0.12), cw - 16, int(ch * 0.86)], outline=(251, 191, 36, 235), width=3)
+
+        # Optional live title preview inside unobstructed upper-center title safe zone
+        if title:
+            ty = int(ch * (0.20 if aspect == "9:16" else 0.18))
+            tb = d.textbbox((0, 0), title, font=f_title)
+            tw = tb[2] - tb[0]
+            th = tb[3] - tb[1]
+            tx = max(14, (cw - tw) // 2)
+            # Subtle dark pill behind title for legibility check
+            d.rounded_rectangle([tx - 12, ty - 8, tx + tw + 12, ty + th + 12], radius=10, fill=(0, 0, 0, 145))
+            d.text((tx, ty), title, fill=(255, 224, 71, 255), font=f_title, stroke_width=2, stroke_fill=(0, 0, 0, 240))
+            if subtitle:
+                sb = d.textbbox((0, 0), subtitle, font=f_sub)
+                sw = sb[2] - sb[0]
+                sx = max(14, (cw - sw) // 2)
+                sy = ty + th + 20
+                d.rounded_rectangle([sx - 10, sy - 5, sx + sw + 10, sy + (sb[3] - sb[1]) + 8], radius=8, fill=(0, 0, 0, 140))
+                d.text((sx, sy), subtitle, fill=(255, 255, 255, 255), font=f_sub)
+
+        merged = Image.alpha_composite(tile, ov).convert("RGB")
+        px_x = pad + idx * (cw + gap)
+        canvas.paste(merged, (px_x, pad))
+        caption = f"#{idx + 1}  @{pk['time_sec']:.2f}s  得分 {pk['score']}"
+        draw_root.text((px_x + 4, pad + ch + 10), caption, fill=(230, 234, 242), font=f_meta)
+
+    canvas.save(out_path, format="PNG", optimize=True)
+    return True
+
+
+def cmd_pick_cover(args: argparse.Namespace) -> int:
+    """Rank sharpest, best-exposed distinct cover frames and render a Douyin safe-zone preview sheet."""
+    ffmpeg_bin = _find_binary("ffmpeg")
+    ffprobe_bin = _find_binary("ffprobe")
+    vid_path = Path(args.input).expanduser().resolve()
+    if not vid_path.exists():
+        return _emit({"ok": False, "error": f"Video not found: {vid_path}"}, code=1)
+
+    meta = probe_file(vid_path, ffprobe_bin)
+    dur = float(meta.get("duration_sec") or 0.0)
+    if dur <= 0:
+        return _emit({"ok": False, "error": f"Unable to probe duration of {vid_path}"}, code=1)
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    frames_dir = Path(args.frames_dir).expanduser().resolve() if args.frames_dir else None
+    if frames_dir:
+        frames_dir.mkdir(parents=True, exist_ok=True)
+
+    cand_n = max(args.top, min(40, args.candidates))
+    edge = min(0.4, dur * 0.08)
+    span = max(0.2, dur - 2 * edge)
+    timestamps = [round(edge + span * ((i + 0.5) / cand_n), 3) for i in range(cand_n)]
+
+    scored: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="jy_cov_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        use_pil = True
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            use_pil = False
+
+        for idx, ts in enumerate(timestamps):
+            fp = tmp / f"c_{idx:03d}.png"
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{ts:.3f}",
+                "-i",
+                str(vid_path),
+                "-frames:v",
+                "1",
+                str(fp),
+            ]
+            if subprocess.run(cmd, capture_output=True).returncode != 0 or not fp.exists():
+                continue
+            if use_pil:
+                metrics = _score_frame_pil(fp)
+            else:
+                metrics = {"score": 50.0, "sharpness": 0.0, "luma_avg": 128.0, "sat_avg": 0.0}
+            scored.append({"time_sec": ts, "_tmp_path": fp, **metrics})
+
+        if not scored:
+            return _emit({"ok": False, "error": "Failed to extract any candidate cover frames."}, code=1)
+
+        # Pick Top-N with minimum time separation so candidates represent distinct moments
+        scored.sort(key=lambda x: -x["score"])
+        min_gap = max(0.8, dur / (max(1, args.top) * 2.4))
+        picks: list[dict[str, Any]] = []
+        for item in scored:
+            if all(abs(item["time_sec"] - p["time_sec"]) >= min_gap for p in picks):
+                picks.append(item)
+                if len(picks) >= args.top:
+                    break
+        if len(picks) < args.top:
+            for item in scored:
+                if item not in picks:
+                    picks.append(item)
+                    if len(picks) >= args.top:
+                        break
+
+        picks.sort(key=lambda x: -x["score"])
+        saved_frames: list[dict[str, Any]] = []
+        for rank, pk in enumerate(picks, 1):
+            saved_p = None
+            if frames_dir:
+                saved_p = frames_dir / f"cover_{rank:02d}_{pk['time_sec']:.2f}s.png"
+                shutil.copy2(pk["_tmp_path"], saved_p)
+            saved_frames.append(
+                {
+                    "rank": rank,
+                    "time_sec": pk["time_sec"],
+                    "score": pk["score"],
+                    "sharpness": pk["sharpness"],
+                    "luma_avg": pk["luma_avg"],
+                    "sat_avg": pk["sat_avg"],
+                    "saved_frame": str(saved_p) if saved_p else None,
+                }
+            )
+
+        preview_ok = _render_douyin_cover_sheet(
+            picks, out_path, aspect=args.aspect, title=args.title, subtitle=args.subtitle
+        )
+        if not preview_ok:
+            # Pure FFmpeg fallback tile if Pillow unavailable
+            for i, pk in enumerate(picks):
+                shutil.copy2(pk["_tmp_path"], tmp / f"top_{i:02d}.png")
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-framerate",
+                    "1",
+                    "-i",
+                    str(tmp / "top_%02d.png"),
+                    "-vf",
+                    f"scale=360:-2,tile={len(picks)}x1:padding=4:color=black",
+                    "-frames:v",
+                    "1",
+                    str(out_path),
+                ],
+                capture_output=True,
+            )
+
+    return _emit(
+        {
+            "ok": True,
+            "input": str(vid_path),
+            "aspect": args.aspect,
+            "preview_sheet": str(out_path),
+            "safe_zone_rendered": preview_ok,
+            "title_preview": args.title,
+            "candidates_evaluated": len(scored),
+            "top_picks": saved_frames,
+        }
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Zero-dependency audiovisual analysis CLI for jianying-auto.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -909,6 +1388,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac.add_argument("--target-y", type=float, default=0.0, help="Target YAVG reference (0 = auto median across clips).")
     p_ac.add_argument("--no-recursive", action="store_true")
     p_ac.set_defaults(func=cmd_audit_color)
+
+    p_dr = sub.add_parser("dissect-ref", help="Dissect a reference video into a reusable shot-pacing & rhythm template.")
+    p_dr.add_argument("input", help="Reference video path.")
+    p_dr.add_argument("-o", "--output", help="Optional output style_template.json path.")
+    p_dr.add_argument("--scene-threshold", type=float, default=0.28, help="FFmpeg scene cut sensitivity 0.1–0.6 (default: 0.28).")
+    p_dr.add_argument("--min-shot-sec", type=float, default=0.45, help="Minimum shot duration in seconds (default: 0.45).")
+    p_dr.add_argument("--skip-beats", action="store_true", help="Skip audio BPM/beat detection.")
+    p_dr.add_argument("--contact-sheet", help="Optional PNG path to render midpoint frames of all detected shots.")
+    p_dr.add_argument("--cols", type=int, default=4, help="Contact sheet grid columns (default: 4).")
+    p_dr.add_argument("--max-shots", type=int, default=36, help="Max shots in contact sheet (default: 36).")
+    p_dr.set_defaults(func=cmd_dissect_ref)
+
+    p_pc = sub.add_parser("pick-cover", help="Select sharpest, best-exposed cover frames & render Douyin safe-zone preview sheet.")
+    p_pc.add_argument("input", help="Input video path.")
+    p_pc.add_argument("-o", "--output", required=True, help="Output Douyin safe-zone preview sheet PNG path.")
+    p_pc.add_argument("--frames-dir", help="Optional directory to also save full-res clean Top-N cover PNGs.")
+    p_pc.add_argument("--top", type=int, default=5, help="Number of distinct cover candidates to select (default: 5).")
+    p_pc.add_argument("--candidates", type=int, default=20, help="Total frames sampled across video (default: 20).")
+    p_pc.add_argument("--aspect", choices=["9:16", "3:4", "16:9"], default="9:16", help="Cover preview aspect & safe-zone template (default: 9:16).")
+    p_pc.add_argument("--title", help="Optional main cover title to preview live inside safe zone.")
+    p_pc.add_argument("--subtitle", help="Optional subtitle line to preview below main title.")
+    p_pc.set_defaults(func=cmd_pick_cover)
 
     return p
 

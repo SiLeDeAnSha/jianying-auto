@@ -49,11 +49,13 @@ jianying-auto/
 │   ├── plan-schema.md           # 声明式分镜 plan.json 规范（含字幕精修规则 & 领导排序红线）
 │   ├── glossary-example.txt     # 本地专有名词错别字纠错词库示例模板
 │   ├── leaders-example.json     # 政务/会议领导官方排序与规范头衔模板
+│   ├── title-examples.md        # 抖音竖屏封面规范与团队历史过审标题案例库模板
 │   ├── ui-index.md              # 剪映专业版无障碍控件 ID 速查字典
 │   ├── windows-notes.md         # Windows 10/11 路径、Mac→Win11 渲染交接与 WinRT OCR 说明
 │   └── macos-pitfalls.md        # 转码、防抖余量、BGM 避让与口播粗剪避坑指南
 └── scripts/
-    ├── media_tools.py           # 零依赖视听分析 CLI（probe / contact-sheet / speech-pauses / detect-beats / duck-bgm / audit-color）
+    ├── media_tools.py           # 零依赖视听分析 CLI（probe / contact-sheet / speech-pauses / detect-beats / duck-bgm / audit-color / dissect-ref / pick-cover）
+    ├── catalog_tools.py         # 素材语义建库、文配画自动匹配与《素材缺口补采清单》引擎（init / annotate / match）
     ├── subtitle_tools.py        # 字幕精修引擎（本地专词库错别字纠错 + 单行字幕防折行自动拆句/缩字）
     ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> 草稿 + 字幕规则 + 领导排序红线校验 + 自动 sync-info & validate）
     ├── plan_tools.py            # 单镜局部热替换与未使用备选素材推荐 CLI（list-shots / replace-shot / suggest-alternatives）
@@ -111,11 +113,18 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 python scripts/media_tools.py probe ./footage/
 python scripts/media_tools.py contact-sheet ./footage/ -o overview.png --cols 4
 
-# 2) 口播/采访自然停顿表 & BGM 真鼓点检测 & 平滑闪避 WAV & 三机位色差体检
+# 2) 口播/采访自然停顿表 & BGM 真鼓点检测 & 平滑闪避 WAV & 三机位色差体检 & 拉片与选封面
 python scripts/media_tools.py speech-pauses interview.mp4
 python scripts/media_tools.py detect-beats bgm.wav
 python scripts/media_tools.py duck-bgm bgm.wav -o bgm_ducked.wav --start 0.24 --duration 30 --duck "12.0-24.0:-22"
 python scripts/media_tools.py audit-color ./footage/
+python scripts/media_tools.py dissect-ref exemplar.mp4 -o style_template.json --contact-sheet ref_shots.png
+python scripts/media_tools.py pick-cover final.mp4 -o cover_preview.png --aspect 9:16 --title "文明养犬进社区" --subtitle "荣县首场宣传启动"
+
+# 2.5) 大批量素材语义建库 + 文配画匹配 + 自动生成《素材缺口与补采需求单》
+python scripts/catalog_tools.py init ./footage/ -o catalog.json --contact-sheet-dir ./sheets
+python scripts/catalog_tools.py annotate --catalog catalog.json --id clip_001 --desc "航拍社区广场群众聚集" --subjects "广场,群众,横幅"
+python scripts/catalog_tools.py match --catalog catalog.json --script voiceover.txt --glossary references/glossary-example.txt --gap-report gaps.md --emit-plan-skeleton skeleton.json
 
 # 3) 字幕精修（专词库自动改错别字 + 强制单行防折行拆句/缩字）
 python scripts/subtitle_tools.py process raw.srt -o clean.srt --glossary references/glossary-example.txt --max-chars 18 --strip-trailing-punct
