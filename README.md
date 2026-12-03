@@ -115,7 +115,7 @@ python scripts/draft_tools.py inspect
 
 ### 2. 跨平台零 Token 本地 UI 桥接：`scripts/jianying_ui.py`
 
-> **安全护栏**：默认严格禁止主动切前台抢占屏幕；仅在明确授权集中操控剪映 UI 时传入 `--allow-foreground`。所有子命令均返回单条结构化 JSON，且自动清理剪映突发的「版本更新 / VIP / 数据图表」类干扰弹窗。
+> **Focus-Guard 前台让权哨兵（默认开启）**：仅在明确传入 `--allow-foreground` 时于启动瞬间激活一次剪映；此后每步操作前均实时校验前台归属（macOS 走 `lsappinfo` ~16ms；Windows 本地走 Win32 ~1ms，SSH Session 0 自动回退 `cua-driver` `z_index`）。一旦你切离剪映（例如切回聊天窗口打字），脚本立刻暂停让权并返回退出码 `2`（`"reason": "user_left_foreground"`），绝不强行抢回焦点。所有子命令均返回单条结构化 JSON，并自动清理突发的版本更新/公告浮窗。
 
 | 子命令 | 说明 | 示例 |
 |---|---|---|
@@ -124,12 +124,12 @@ python scripts/draft_tools.py inspect
 | `open <草稿名>` | 从首页打开指定草稿进入编辑界面 | `python scripts/jianying_ui.py open "我的草稿"` |
 | `stop` | 优雅退出剪映并清理会话 | `python scripts/jianying_ui.py stop` |
 | `inspect-ui` | 零截图实时扫描顶栏/左区/右区（含输入框槽位）/时间轴/导出弹窗控件 ID | `python scripts/jianying_ui.py inspect-ui --region all` |
-| `zoom-fit` | 一键缩放时间轴至全景（适配多镜头长片） | `python scripts/jianying_ui.py zoom-fit` |
+| `zoom-fit` | 一键缩放时间轴至全景（优先发原生 `Shift+Z` 快捷键，失败再回退工具栏按钮） | `python scripts/jianying_ui.py zoom-fit` |
 | `seek` | 播放头精准卡点（按秒数/时间码闭环校准，或按片段起止边缘） | `python scripts/jianying_ui.py seek --to 2.5` / `--clip clip2.mp4 --edge start` |
 | `add-resource` | 全能在线资源库添加（自动翻页 `>>`/`<<`、下载、过滤空名功能弹窗、支持 `--at` / `--at-clip` 卡点） | `python scripts/jianying_ui.py add-resource --tab 音频 --category 音效库 --name "唰" --at 2.5` |
-| `stabilize` | 选中指定视频片段并开启原生 AI 防抖 | `python scripts/jianying_ui.py stabilize --clip "clip1.mp4"` |
-| `toggle-panel` | 通用右侧属性面板开关与下拉选择（降噪/超清/补帧/抠像等 16+ 项） | `python scripts/jianying_ui.py toggle-panel --clip "clip1.mp4" --group automationvideoNoiseReductionGroup` |
-| `set-param` | 通过 SpinBox 数字输入框精确设置右侧任意参数（支持画面/美颜/变速/音频/调节，`--verify` 可回读校验） | `python scripts/jianying_ui.py set-param --panel screen --tab base --slot 0 --value 120` |
+| `stabilize` | 支持单片段或 `--clips` / `--exclude` 一次性 `Cmd/Ctrl+点击` 批量多选并幂等开启原生 AI 防抖（`--state on\|off\|toggle`） | `python scripts/jianying_ui.py --allow-foreground stabilize --clips all --exclude "0092,C0024" --state on` |
+| `toggle-panel` | 通用右侧属性面板开关与下拉选择（支持 `--panel screen\|audio\|speed\|adjust`、`--clips` 批量多选、PNG 青色复选框幂等防反关；Windows 11.9+ 自动走 WinRT OCR 中文匹配） | `python scripts/jianying_ui.py --allow-foreground toggle-panel --panel audio --clip "C0024" --group automationdenoiseSwitch --state on` |
+| `set-param` | 通过 SpinBox 数字输入框直填精确数值（严禁点 `▲/▼` 步进或拖滑块；支持 `--clips` 批量直填、Windows WinRT OCR 定位与 `--verify` 回读校验） | `python scripts/jianying_ui.py --allow-foreground set-param --panel audio --clip "C0024" --slot 1 --value 0.1` |
 | `auto-captions` | 打开「字幕 → 识别字幕」并触发智能识别 | `python scripts/jianying_ui.py auto-captions` |
 | `export` | 设置分辨率/帧率（`480p`~`4k`、`24`~`120fps`）、监控出片并 `ffprobe` 校验；Windows 支持 `--backend auto\|cua\|pyjianying` | `python scripts/jianying_ui.py --allow-foreground export --res 4k --fps 60 --output-dir ./out --quit-after` |
 
@@ -138,10 +138,14 @@ python scripts/draft_tools.py inspect
 ## 关键避坑与客观边界
 
 1. **字体版权铁律（防侵权）**：仅允许使用**明确免费可商用字体**（如思源黑体/宋体、阿里巴巴普惠体、站酷免费商用系列、HarmonyOS Sans、MiSans、台北黑体等）或**剪映内置且在当前会员授权范围内的字体**；严禁私自调用未授权的第三方商业字库。
-2. **草稿 JSON 差异**：macOS 剪映读写 `draft_info.json`（保存后加密）；Windows 5.x/6.x 直接读 `draft_content.json`，新版亦可能使用 `draft_info.json`。`draft_tools.py sync-info` 与 `validate` 已自动兼容两平台并保护加密文件不被覆盖。
-3. **`pyJianYingDraft 0.3.1` 关键用法**：建轨使用 `script.append_track(draft.TrackSpec(TrackType.video))`；`add_transition()` 必须在 `add_segment()` **之前**调用；时间一律使用整数微秒 `int(round(sec * 1_000_000))`。
-4. **窗口前台边界与“零干扰”推荐**：剪映编辑主窗口为自绘 Qt 窗口，单机操作 UI 时那 15~30 秒无法被完全遮挡。推荐两套落地姿势：
-   - **单机**：平时 85%~90% 离线写草稿（不开剪映、0 干扰），最后集中 15~30 秒带 `--allow-foreground` 跑完原生增强与导出并自动关闭；
+2. **批量多选、输入框直填与 VIP 预检**：
+   - 多个片段施加同类操作（如批量防抖、批量调音量/淡入淡出）务必用 `--clips` / `--exclude` 一次性多选后单次触发，避免逐段循环点击；全局调色优先用「调节片段」或复制/粘贴属性（macOS `⌥⌘C/V` · Win `Ctrl+Alt+C/V`）。
+   - 所有滑块参数一律通过 `set-param` 双击数字框直填精确值，严禁反复点击 `▲/▼` 步进或拖拽滑块。
+   - 涉及带 `💎` 标志的 VIP 权益项（如音频降噪、响度统一、超清画质、一键画质提升）前先核验账号会员状态，避免非 VIP 账号导出被拦截。
+3. **草稿 JSON 差异**：macOS 剪映读写 `draft_info.json`（保存后加密）；Windows 5.x/6.x 直接读 `draft_content.json`，新版亦可能使用 `draft_info.json`。`draft_tools.py sync-info` 与 `validate` 已自动兼容两平台并保护加密文件不被覆盖。
+4. **`pyJianYingDraft 0.3.1` 关键用法**：建轨使用 `script.append_track(draft.TrackSpec(TrackType.video))`；`add_transition()` 必须在 `add_segment()` **之前**调用；时间一律使用整数微秒 `int(round(sec * 1_000_000))`。
+5. **前台交互与“离开即暂停”协作体验**：
+   - **单机协作（默认推荐）**：85%~90% 工作通过离线脚本零干扰完成；剩余 15~30 秒原生 UI 增强/导出在 **Focus-Guard** 保护下执行——你随时可以切回聊天或其它应用打字，脚本会立刻暂停让权绝不抢回焦点。
    - **双机（Mac 主力 + Win11 独显工作站）**：通过 SSH + NAS 把剪映 UI/导出任务交给独立的 Windows 11 工作站执行，主力 Mac 全程 100% 0 干扰且享 NVENC 硬件加速。
 
 ---

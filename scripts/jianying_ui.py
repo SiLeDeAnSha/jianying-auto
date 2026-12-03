@@ -73,6 +73,8 @@ FFPROBE_BIN = shutil.which("ffprobe") or ("" if IS_WIN else "/opt/homebrew/bin/f
 SESSION = f"jianying-ui-{os.getpid()}"
 KEEP_SESSION = False
 ALLOW_FOREGROUND = False
+FOCUS_GUARD = True
+_FG_ACTIVATED_ONCE = False
 PERSISTENT_SESSION_NAME = "jianying-work"
 _CURSOR_HIDDEN_SESSIONS: set[str] = set()
 
@@ -88,19 +90,86 @@ def _hide_agent_cursor_once() -> None:
         )
 
 
-def _frontmost_app() -> str:
+def _frontmost_app_info() -> tuple[str, str]:
+    """Fast detection of current foreground app (name/title, bundle_id/exe_name) on both macOS and Windows (including SSH Session 0)."""
     if IS_WIN:
         try:
-            hwnd = ctypes.windll.user32.GetForegroundWindow()
-            return str(int(hwnd)) if hwnd else ""
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                # Local interactive desktop (Session 1): ~1ms Win32 lookup
+                tbuf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, tbuf, 256)
+                title = tbuf.value.strip()
+                fg_pid = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(fg_pid))
+                exe_name = ""
+                if fg_pid.value:
+                    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, fg_pid.value)
+                    if hproc:
+                        try:
+                            pbuf = ctypes.create_unicode_buffer(512)
+                            psize = ctypes.c_ulong(512)
+                            if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psize)):
+                                exe_name = os.path.basename(pbuf.value)
+                        finally:
+                            kernel32.CloseHandle(hproc)
+                return (title or exe_name, exe_name)
         except Exception:
-            return ""
+            pass
+        # SSH Session 0 fallback: query Session 1 desktop z-order via cua-driver
+        try:
+            res = cua_call("list_windows", {"on_screen_only": True}, allow_fail=True)
+            wins = [w for w in (res.get("windows") or []) if w.get("is_on_screen", True) and w.get("z_index") is not None]
+            if wins:
+                top = max(wins, key=lambda w: int(w.get("z_index", -1)))
+                return ((top.get("title") or top.get("app_name") or "").strip(), (top.get("app_name") or "").strip())
+        except Exception:
+            pass
+        return ("", "")
+    try:
+        asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=1.5)
+        if asn.returncode == 0 and asn.stdout.strip():
+            info = subprocess.run(
+                ["lsappinfo", "info", "-only", "bundleid", "-only", "name", asn.stdout.strip()],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if info.returncode == 0 and info.stdout:
+                txt = info.stdout
+                m_name = re.search(r'^"([^"]+)"', txt)
+                m_bid = re.search(r'bundleID="([^"]+)"', txt)
+                return (m_name.group(1) if m_name else "", m_bid.group(1) if m_bid else "")
+    except Exception:
+        pass
     proc = subprocess.run(
         ["osascript", "-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
         capture_output=True,
         text=True,
     )
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+    return (proc.stdout.strip() if proc.returncode == 0 else "", "")
+
+
+def _frontmost_app() -> str:
+    name, _ = _frontmost_app_info()
+    return name
+
+
+def _is_jianying_frontmost() -> bool:
+    name, bid = _frontmost_app_info()
+    low_n = name.lower()
+    low_b = bid.lower()
+    if IS_WIN:
+        if ("jianying" in low_b) or ("jianying" in low_n) or ("剪映" in name) or name.startswith("导出-"):
+            return True
+        # When neither Win32 nor Session 1 z-order returned an identifiable window, avoid false-positive yield
+        if not name and not bid:
+            return True
+        return False
+    return ("com.lemon.lvpro" in low_b) or ("videofusion" in low_n) or ("剪映" in name) or ("jianying" in low_n)
 
 
 def _restore_frontmost_app(app_name: str) -> None:
@@ -113,8 +182,138 @@ def _restore_frontmost_app(app_name: str) -> None:
             except Exception:
                 pass
         return
-    if app_name != "VideoFusion-macOS":
+    if app_name not in ("VideoFusion-macOS", "剪映专业版"):
         subprocess.run(["osascript", "-e", f'tell application "{app_name}" to activate'], capture_output=True)
+
+
+class UIError(RuntimeError):
+    pass
+
+
+class FocusYieldedError(UIError):
+    """Raised when the user leaves JianyingPro foreground so automation pauses immediately without stealing focus."""
+
+    def __init__(self, frontmost: str, stage: str = ""):
+        self.frontmost = frontmost or "unknown"
+        self.stage = stage
+        msg = f"Paused automatically because user switched foreground away from JianyingPro (frontmost={self.frontmost!r}, stage={stage!r})."
+        super().__init__(msg)
+
+
+def check_focus_guard(stage: str = "") -> None:
+    """Pause immediately if FOCUS_GUARD is active and JianyingPro is no longer the frontmost app."""
+    if not FOCUS_GUARD:
+        return
+    if not _is_jianying_frontmost():
+        name, bid = _frontmost_app_info()
+        label = f"{name} ({bid})" if (name and bid) else (name or bid or "other app")
+        raise FocusYieldedError(frontmost=label, stage=stage)
+
+
+def ensure_jianying_frontmost(pid: int, *, stage: str = "", settle: float = 0.45) -> None:
+    """Allow bringing JianyingPro forward at most ONCE per invocation; if user leaves afterwards, yield immediately."""
+    global _FG_ACTIVATED_ONCE
+    if _is_jianying_frontmost():
+        _FG_ACTIVATED_ONCE = True
+        return
+    if _FG_ACTIVATED_ONCE and FOCUS_GUARD:
+        check_focus_guard(stage=stage)
+    activate_app(pid, settle=settle)
+
+
+def _is_checkbox_checked_in_png(
+    png_path: str,
+    bounds: dict[str, float],
+    sx: float,
+    sy: float,
+    frame: dict[str, float],
+    *,
+    pixel_box: tuple[int, int, int, int] | None = None,
+) -> bool | None:
+    """Zero-dependency PNG pixel check for JianYing's cyan checked checkbox vs dark-gray unchecked box (macOS & Windows)."""
+    import struct
+    import zlib
+
+    try:
+        with open(png_path, "rb") as f:
+            data = f.read()
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            return None
+        pos = 8
+        idat = bytearray()
+        w = h = color_type = 0
+        while pos < len(data):
+            length = struct.unpack(">I", data[pos : pos + 4])[0]
+            ctype = data[pos + 4 : pos + 8]
+            chunk = data[pos + 8 : pos + 8 + length]
+            pos += 12 + length
+            if ctype == b"IHDR":
+                w, h, _, color_type = struct.unpack(">IIBB", chunk[:10])
+            elif ctype == b"IDAT":
+                idat.extend(chunk)
+            elif ctype == b"IEND":
+                break
+        if color_type not in (2, 6) or w <= 0 or h <= 0:
+            return None
+        raw = zlib.decompress(bytes(idat))
+        bpp = 4 if color_type == 6 else 3
+        stride = w * bpp
+
+        if pixel_box is not None:
+            x0, y0, x1, y1 = pixel_box
+            x0, x1 = max(0, x0), min(w, x1)
+            y0, y1 = max(0, y0), min(h, y1)
+        else:
+            rx = frame["x"] - bounds["x"]
+            ry = frame["y"] - bounds["y"]
+            # Cover JianYing right-inspector checkbox padding (+0..+44pt) while staying clear of right-side VIP diamond icons
+            x0 = max(0, int((rx - 2.0) * sx))
+            x1 = min(w, int((rx + 44.0) * sx))
+            y0 = max(0, int((ry - 4.0) * sy))
+            y1 = min(h, int((ry + max(frame.get("h", 22.0), 22.0) + 18.0) * sy))
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        prev = bytearray(stride)
+        idx = 0
+        cyan = 0
+        total = 0
+        for y in range(y1):
+            ft = raw[idx]
+            idx += 1
+            row = bytearray(raw[idx : idx + stride])
+            idx += stride
+            if ft == 1:
+                for i in range(bpp, stride):
+                    row[i] = (row[i] + row[i - bpp]) & 0xFF
+            elif ft == 2:
+                for i in range(stride):
+                    row[i] = (row[i] + prev[i]) & 0xFF
+            elif ft == 3:
+                for i in range(stride):
+                    a = row[i - bpp] if i >= bpp else 0
+                    row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+            elif ft == 4:
+                for i in range(stride):
+                    a = row[i - bpp] if i >= bpp else 0
+                    b = prev[i]
+                    c = prev[i - bpp] if i >= bpp else 0
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    row[i] = (row[i] + (a if (pa <= pb and pa <= pc) else (b if pb <= pc else c))) & 0xFF
+            if y >= y0:
+                for x in range(x0, x1):
+                    o = x * bpp
+                    r, g, b = row[o], row[o + 1], row[o + 2]
+                    total += 1
+                    if g > 135 and b > 140 and (g - r) > 45:
+                        cyan += 1
+            prev = row
+        if total == 0:
+            return None
+        return cyan >= 25
+    except Exception:
+        return None
 
 
 POPUP_TITLE_KEYWORDS = ("版本更新", "数据图表", "更新", "升级", "VIP", "会员", "公告", "活动", "提示")
@@ -155,10 +354,6 @@ def _close_known_popups(pid: int) -> list[str]:
     if closed:
         time.sleep(0.45)
     return closed
-
-
-class UIError(RuntimeError):
-    pass
 
 
 def _emit(payload: dict[str, Any], code: int = 0) -> int:
@@ -450,6 +645,8 @@ def click_frame_center(
         pt_y = frame["y"] + frame["h"] / 2.0 + y_offset_pt
         cx = int(round((pt_x - bounds["x"]) * sx))
         cy = int(round((pt_y - bounds["y"]) * sy))
+        if delivery_mode == "foreground":
+            ensure_jianying_frontmost(pid, stage="click_frame_center")
         res = cua_call(
             "click",
             {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": delivery_mode},
@@ -459,13 +656,14 @@ def click_frame_center(
         if err_code in ("px_frame_mismatch", "screenshot_context_missing") and retry == 0:
             if not ALLOW_FOREGROUND:
                 raise UIError(f"Aborted without stealing focus ({err_code}): JianyingPro window is off-screen or resized. Pass --allow-foreground only when foreground interaction is authorized.")
-            activate_app(pid, settle=0.4)
+            ensure_jianying_frontmost(pid, stage="click_frame_center_retry", settle=0.4)
             wins_now = list_jianying_windows(pid)
             cur_win = next((w for w in wins_now if w["window_id"] == wid), cur_win)
             continue
         if err_code == "target_occluded" and delivery_mode == "background":
             if not ALLOW_FOREGROUND:
                 raise UIError("Aborted without stealing focus (target_occluded): JianyingPro is covered by another window. Pass --allow-foreground to allow bringing it forward.")
+            ensure_jianying_frontmost(pid, stage="click_target_occluded", settle=0.35)
             res = cua_call(
                 "click",
                 {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "foreground"},
@@ -475,6 +673,7 @@ def click_frame_center(
         if err_code == "foreground_unavailable":
             if not ALLOW_FOREGROUND:
                 raise UIError("Aborted without stealing focus (foreground_unavailable). Pass --allow-foreground to authorize foreground click.")
+            ensure_jianying_frontmost(pid, stage="click_desktop_fallback", settle=0.35)
             dshot = os.path.join(tempfile.gettempdir(), f"jianying_ui_desktop_{os.getpid()}.png")
             dst = cua_call(
                 "get_desktop_state",
@@ -484,6 +683,7 @@ def click_frame_center(
             scale = float(scr.get("scale_factor") or dst.get("scale_factor") or sx)
             dx = int(round(pt_x * scale))
             dy = int(round(pt_y * scale))
+            check_focus_guard(stage="click_desktop_fallback_exec")
             cua_call("click", {"scope": "desktop", "x": dx, "y": dy, "delivery_mode": "foreground"})
             return
         if err_code:
@@ -492,14 +692,18 @@ def click_frame_center(
 
 
 def activate_app(pid: int, settle: float = 0.7) -> None:
+    global _FG_ACTIVATED_ONCE
     if not ALLOW_FOREGROUND:
         raise UIError("Refused to activate JianyingPro without --allow-foreground (strict no-focus-steal mode).")
+    if _FG_ACTIVATED_ONCE and FOCUS_GUARD and not _is_jianying_frontmost():
+        check_focus_guard(stage="activate_app_blocked_reacquire")
     if IS_MAC:
         subprocess.run(
             ["osascript", "-e", f'tell application "{JIANYING_APP}" to activate'],
             capture_output=True,
         )
     cua_call("bring_to_front", {"pid": pid}, allow_fail=True)
+    _FG_ACTIVATED_ONCE = True
     time.sleep(settle)
 
 
@@ -956,8 +1160,12 @@ def _read_timeline_progress(pid: int, ed_win: dict[str, Any], fps: float = 30.0)
 
 
 def _zoom_timeline_fit(pid: int, ed_win: dict[str, Any]) -> bool:
-    """Click timeline toolbar `quicklyAdjustZoomFit` so long timelines fit inside one visible viewport."""
+    """Fit full timeline into one viewport: prefer native Shift+Z shortcut, fall back to quicklyAdjustZoomFit button."""
     wid = ed_win["window_id"]
+    if _is_jianying_frontmost():
+        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": ["shift", "z"], "delivery_mode": "foreground"}, allow_fail=True)
+        time.sleep(0.45)
+        return True
     st = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False})
     btn = next((o for o in (st.get("observations") or []) if o.get("label") == "quicklyAdjustZoomFit"), None)
     if not btn:
@@ -1114,48 +1322,343 @@ def cmd_seek(args: argparse.Namespace) -> int:
     return _emit(res)
 
 
+def _select_video_clips(
+    pid: int,
+    ed_win: dict[str, Any],
+    *,
+    clip_filter: str | None = None,
+    clips_csv: str | None = None,
+    exclude_csv: str | None = None,
+    clip_index: int = 0,
+) -> list[dict[str, Any]]:
+    """Select one or multiple timeline video clips (Cmd/Ctrl+click multi-select) with Focus-Guard protection."""
+    wid = ed_win["window_id"]
+    bounds = ed_win["bounds"]
+
+    include_tokens = [s.strip().lower() for s in (clips_csv or "").split(",") if s.strip()]
+    exclude_tokens = [s.strip().lower() for s in (exclude_csv or "").split(",") if s.strip()]
+    select_all = any(t in ("all", "*") for t in include_tokens)
+
+    def _find_clips() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        shot_path = os.path.join(tempfile.gettempdir(), f"jy_sel_{wid}.png")
+        st = cua_call(
+            "get_window_state",
+            {
+                "pid": pid,
+                "window_id": wid,
+                "tree_format": "elements",
+                "max_elements": 600,
+                "include_screenshot": True,
+                "max_image_dimension": 0,
+                "screenshot_out_file": shot_path,
+            },
+        )
+        vclips = [o for o in (st.get("observations") or []) if (o.get("label") or "").startswith("MTLSVideoP:")]
+        # Stable track-then-time sort: bottom/main track vs overlay tracks separated cleanly by y, then left-to-right x
+        vclips.sort(key=lambda o: (round(o["frame"]["y"] / 12.0), o["frame"]["x"]))
+        if not vclips:
+            return [], [], st
+
+        def _is_excluded(c: dict[str, Any]) -> bool:
+            lbl = (c.get("label") or "").lower()
+            return any(ex in lbl for ex in exclude_tokens)
+
+        if include_tokens:
+            if select_all:
+                matched = [c for c in vclips if not _is_excluded(c)]
+            else:
+                matched = [
+                    c for c in vclips
+                    if any(tok in (c.get("label") or "").lower() for tok in include_tokens) and not _is_excluded(c)
+                ]
+        elif clip_filter:
+            cand = next((c for c in vclips if clip_filter.lower() in (c.get("label") or "").lower() and not _is_excluded(c)), None)
+            matched = [cand] if cand else []
+        else:
+            cand = vclips[clip_index] if 0 <= clip_index < len(vclips) else None
+            matched = [cand] if cand else []
+        return vclips, matched, st
+
+    clips, matched, st_sel = _find_clips()
+    if not matched:
+        if _zoom_timeline_fit(pid, ed_win):
+            clips, matched, st_sel = _find_clips()
+
+    if not clips and IS_WIN:
+        # Windows JianYing 11.9+ (Qt6Quick strips UIA children): fall back to WinRT OCR on timeline area
+        st_ocr, ocr_items, _ = _win_ocr_window(pid, wid)
+        sw = float(st_ocr.get("screenshot_width") or bounds["width"] or 1920)
+        sh = float(st_ocr.get("screenshot_height") or bounds["height"] or 1080)
+        if select_all and not exclude_tokens:
+            ensure_jianying_frontmost(pid, stage="win_select_all_clips", settle=0.35)
+            check_focus_guard(stage="win_select_all_click")
+            cua_call("click", {"pid": pid, "window_id": wid, "x": int(sw * 0.35), "y": int(sh * 0.80), "delivery_mode": "foreground"})
+            time.sleep(0.2)
+            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"})
+            time.sleep(0.45)
+            return [{"label": "WIN_OCR:ALL_CLIPS", "frame": {"x": bounds["x"], "y": bounds["y"], "w": 0, "h": 0}}]
+
+        tl_items = [it for it in ocr_items if it["y"] >= sh * 0.56]
+        tl_items.sort(key=lambda it: (round(it["y"] / 18.0), it["x"]))
+
+        def _win_excl(txt: str) -> bool:
+            low = txt.lower()
+            return any(ex in low for ex in exclude_tokens)
+
+        if include_tokens:
+            ocr_matched = [
+                it for it in tl_items
+                if (select_all or any(tok in it["text"].lower() for tok in include_tokens)) and not _win_excl(it["text"])
+            ]
+        elif clip_filter:
+            cand = next((it for it in tl_items if clip_filter.lower() in it["text"].lower() and not _win_excl(it["text"])), None)
+            ocr_matched = [cand] if cand else []
+        else:
+            ocr_matched = [tl_items[clip_index]] if 0 <= clip_index < len(tl_items) else []
+
+        if not ocr_matched:
+            raise UIError(
+                f"Windows OCR found no timeline clips matching (clip={clip_filter!r}, clips={clips_csv!r}, exclude={exclude_csv!r}); "
+                f"visible timeline texts: {[it['text'] for it in tl_items[:25]]}"
+            )
+        if len(ocr_matched) > 1:
+            ensure_jianying_frontmost(pid, stage="win_multi_select_start", settle=0.35)
+        for idx, it in enumerate(ocr_matched):
+            cx = int(it["x"] + it["w"] / 2)
+            cy = int(it["y"] + it["h"] / 2)
+            if len(ocr_matched) > 1:
+                check_focus_guard(stage=f"win_multi_select_{idx + 1}_of_{len(ocr_matched)}")
+                params: dict[str, Any] = {
+                    "pid": pid,
+                    "window_id": wid,
+                    "x": cx,
+                    "y": cy,
+                    "delivery_mode": "foreground",
+                    "post_action_wait": "none",
+                }
+                if idx > 0:
+                    params["modifier"] = [PRIMARY_MOD]
+                cua_call("click", params)
+                time.sleep(0.18)
+            else:
+                cua_call("click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "background"})
+                time.sleep(0.5)
+        time.sleep(0.5)
+        return [{"label": f"WIN_OCR:{it['text']}", "frame": {"x": it["x"], "y": it["y"], "w": it["w"], "h": it["h"]}} for it in ocr_matched]
+
+    if not clips:
+        raise UIError("No video clips (MTLSVideoP:*) found on timeline")
+    if not matched:
+        raise UIError(
+            f"No video clips matched (clip={clip_filter!r}, clips={clips_csv!r}, exclude={exclude_csv!r}, index={clip_index}); "
+            f"available: {[c['label'] for c in clips]}"
+        )
+
+    # Single-clip fast path (background first, then foreground under Focus-Guard)
+    if len(matched) == 1:
+        chosen = matched[0]
+        for mode in ("background", "foreground"):
+            if mode == "foreground":
+                ensure_jianying_frontmost(pid, stage="select_video_clip", settle=0.35)
+            click_frame_center(pid, ed_win, chosen["frame"], delivery_mode=mode)
+            time.sleep(0.55)
+            st_chk = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False})
+            if any(o.get("label") == "video_screen" for o in (st_chk.get("observations") or [])):
+                return [chosen]
+        raise UIError(f"Clicked {chosen['label']!r} but right inspector did not switch to video panel (possible blocking modal or occluded timeline)")
+
+    # Multi-select path: activate JianYing at most once, then Cmd/Ctrl+click all targets with per-step Focus-Guard
+    ensure_jianying_frontmost(pid, stage="multi_select_start", settle=0.35)
+    sx = (st_sel.get("screenshot_width") or bounds["width"]) / bounds["width"]
+    sy = (st_sel.get("screenshot_height") or bounds["height"]) / bounds["height"]
+    for idx, c in enumerate(matched):
+        check_focus_guard(stage=f"multi_select_clip_{idx + 1}_of_{len(matched)}")
+        f = c["frame"]
+        cx = int(round((f["x"] - bounds["x"] + f["w"] / 2.0) * sx))
+        cy = int(round((f["y"] - bounds["y"] + f["h"] / 2.0) * sy))
+        params: dict[str, Any] = {
+            "pid": pid,
+            "window_id": wid,
+            "x": cx,
+            "y": cy,
+            "delivery_mode": "foreground",
+            "post_action_wait": "none",
+        }
+        if idx > 0:
+            params["modifier"] = [PRIMARY_MOD]
+        cua_call("click", params)
+        time.sleep(0.16)
+    time.sleep(0.55)
+    return matched
+
+
 def _select_video_clip(
     pid: int,
     ed_win: dict[str, Any],
     clip_filter: str | None,
     clip_index: int,
 ) -> dict[str, Any]:
+    return _select_video_clips(pid, ed_win, clip_filter=clip_filter, clip_index=clip_index)[0]
+
+
+WIN_PANEL_LABELS: dict[str, tuple[str, ...]] = {
+    "video_screen": ("画面",),
+    "video_audio": ("音频",),
+    "video_speed": ("变速",),
+    "video_animation": ("动画",),
+    "video_adjust": ("调整", "调节"),
+}
+
+WIN_SUBTAB_LABELS: dict[str, tuple[str, ...]] = {
+    "base": ("基础",),
+    "keying": ("抠像",),
+    "mask": ("蒙版",),
+    "beauty": ("美颜美体", "美颜"),
+    "vc": ("换音色",),
+    "effects": ("声音效果",),
+}
+
+WIN_GROUP_LABELS: dict[str, tuple[str, ...]] = {
+    "automationantishakinggroup": ("视频防抖", "画面防抖", "防抖"),
+    "automationdenoiseswitch": ("音频降噪", "降噪"),
+    "automationloudnessswitch": ("响度统一",),
+    "automationvocalbeautifygroup": ("人声美化",),
+    "automationsoundseparationview": ("声音分离",),
+    "automationintelligentqualitygroup": ("一键画质提升", "智能画质"),
+    "automationqualityenhancegroup": ("画质增强",),
+    "automationsuperresolutiongroup": ("超清画质",),
+    "automationvideonoisereductiongroup": ("画面降噪",),
+    "automationvideosmartcomplementframegroup": ("智能补帧",),
+    "automationdeflickgroup": ("消除频闪",),
+    "automationsmartmotion": ("运动模糊", "智能运动"),
+    "automationoutlinegroup": ("描边",),
+    "automationshadowgroup": ("阴影",),
+}
+
+
+def _toggle_right_panel_group_win_ocr(
+    pid: int,
+    ed_win: dict[str, Any],
+    selected: list[dict[str, Any]],
+    *,
+    panel_used: str,
+    sub_tab: str,
+    group_name: str,
+    option_label: str | None,
+    desired_state: str,
+) -> dict[str, Any]:
+    """Windows 11.9+ Qt6Quick WinRT OCR fallback for right-inspector idempotent toggles (with Focus-Guard)."""
     wid = ed_win["window_id"]
+    bounds = ed_win["bounds"]
+    st0, items0, _ = _win_ocr_window(pid, wid)
+    sw = float(st0.get("screenshot_width") or bounds["width"] or 1920)
+    sh = float(st0.get("screenshot_height") or bounds["height"] or 1080)
 
-    def _find_clip() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-        st = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False})
-        vclips = [o for o in (st.get("observations") or []) if (o.get("label") or "").startswith("MTLSVideoP:")]
-        vclips.sort(key=lambda o: o["frame"]["x"])
-        if not vclips:
-            return [], None
-        if clip_filter:
-            cand = next((c for c in vclips if clip_filter.lower() in (c.get("label") or "").lower()), None)
-        else:
-            cand = vclips[clip_index] if 0 <= clip_index < len(vclips) else None
-        return vclips, cand
-
-    clips, chosen = _find_clip()
-    if not chosen:
-        # Long-timeline fallback: click quicklyAdjustZoomFit to bring all clips into view and retry once
-        if _zoom_timeline_fit(pid, ed_win):
-            clips, chosen = _find_clip()
-
-    if not clips:
-        raise UIError("No video clips (MTLSVideoP:*) found on timeline")
-    if not chosen:
-        if clip_filter:
-            raise UIError(f"Clip matching {clip_filter!r} not found even after zoom-fit; available: {[c['label'] for c in clips]}")
-        raise UIError(f"--index {clip_index} out of range after zoom-fit (found {len(clips)} clip(s))")
-
-    for mode in ("background", "foreground"):
+    # Switch sub-tab if requested
+    sub_cands = WIN_SUBTAB_LABELS.get(sub_tab.lower(), (sub_tab,))
+    sub_hit = next(
+        (it for it in items0 if it["x"] >= sw * 0.70 and sh * 0.06 <= it["y"] <= sh * 0.18 and any(c in it["text"] for c in sub_cands)),
+        None,
+    )
+    if sub_hit:
+        mode = "foreground" if _FG_ACTIVATED_ONCE else "background"
         if mode == "foreground":
-            activate_app(pid, settle=0.35)
-        click_frame_center(pid, ed_win, chosen["frame"], delivery_mode=mode)
-        time.sleep(0.65)
-        st_chk = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False})
-        if any(o.get("label") == "video_screen" for o in (st_chk.get("observations") or [])):
-            return chosen
-    raise UIError(f"Clicked {chosen['label']!r} but right inspector did not switch to video panel (possible blocking modal or occluded timeline)")
+            check_focus_guard(stage=f"win_subtab_{sub_tab}")
+        cua_call("click", {"pid": pid, "window_id": wid, "x": int(sub_hit["x"] + sub_hit["w"] / 2), "y": int(sub_hit["y"] + sub_hit["h"] / 2), "delivery_mode": mode})
+        time.sleep(0.45)
+
+    # Scroll to top of right inspector, then search down for Chinese group label
+    scroll_x = int(sw * 0.88)
+    scroll_y = int(sh * 0.32)
+    cua_call("scroll", {"pid": pid, "window_id": wid, "x": scroll_x, "y": scroll_y, "direction": "up", "amount": 35, "delivery_mode": "background"}, allow_fail=True)
+    time.sleep(0.35)
+
+    keywords = WIN_GROUP_LABELS.get(group_name.lower(), (group_name,))
+    hit = None
+    shot_hit = ""
+    seen: list[str] = []
+    for _ in range(9):
+        if _FG_ACTIVATED_ONCE:
+            check_focus_guard(stage=f"win_scroll_{group_name}")
+        _, items, shot_path = _win_ocr_window(pid, wid)
+        right_items = [it for it in items if it["x"] >= sw * 0.72 and sh * 0.13 <= it["y"] <= sh * 0.56]
+        for it in right_items:
+            if it["text"] not in seen:
+                seen.append(it["text"])
+        cand = next((it for it in right_items if any(k.lower() in it["text"].lower() for k in keywords)), None)
+        if cand:
+            hit = cand
+            shot_hit = shot_path
+            break
+        cua_call("scroll", {"pid": pid, "window_id": wid, "x": scroll_x, "y": scroll_y, "direction": "down", "amount": 8, "delivery_mode": "background"}, allow_fail=True)
+        time.sleep(0.35)
+
+    if not hit:
+        raise UIError(f"Windows OCR did not find {group_name!r} ({keywords}) in {panel_used}/{sub_tab}; seen: {seen[:25]}")
+
+    # Check cyan checkbox pixel region immediately to the LEFT of the Chinese label text
+    cb_box = (
+        max(0, int(hit["x"] - 42)),
+        max(0, int(hit["y"] - 6)),
+        max(0, int(hit["x"] - 2)),
+        int(hit["y"] + hit["h"] + 8),
+    )
+    was_checked = _is_checkbox_checked_in_png(shot_hit, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
+    should_click = True
+    action_taken = "toggled"
+    if desired_state == "on" and was_checked is True:
+        should_click = False
+        action_taken = "already_on"
+    elif desired_state == "off" and was_checked is False:
+        should_click = False
+        action_taken = "already_off"
+
+    if should_click:
+        click_mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
+        if click_mode == "foreground":
+            check_focus_guard(stage=f"win_toggle_{group_name}")
+        cb_x = max(0, int(hit["x"] - 18))
+        cb_y = int(hit["y"] + hit["h"] / 2)
+        cua_call("click", {"pid": pid, "window_id": wid, "x": cb_x, "y": cb_y, "delivery_mode": click_mode})
+        time.sleep(0.8)
+        action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
+
+    selected_option = None
+    if option_label and desired_state != "off":
+        # Open dropdown right below the toggled row via OCR
+        _, items_after, _ = _win_ocr_window(pid, wid)
+        below = [it for it in items_after if it["x"] >= sw * 0.78 and hit["y"] + 8 < it["y"] <= hit["y"] + 75]
+        below.sort(key=lambda it: it["y"])
+        if below:
+            dd = below[0]
+            ensure_jianying_frontmost(pid, stage="win_dropdown_open", settle=0.25)
+            check_focus_guard(stage="win_dropdown_click")
+            cua_call("click", {"pid": pid, "window_id": wid, "x": int(dd["x"] + dd["w"] / 2), "y": int(dd["y"] + dd["h"] / 2), "delivery_mode": "foreground"})
+            time.sleep(0.45)
+            _, items_pop, _ = _win_ocr_window(pid, wid)
+            opt_hit = next((it for it in items_pop if option_label.lower() in it["text"].lower() and it["x"] >= sw * 0.72), None)
+            if opt_hit:
+                check_focus_guard(stage="win_dropdown_pick")
+                cua_call("click", {"pid": pid, "window_id": wid, "x": int(opt_hit["x"] + opt_hit["w"] / 2), "y": int(opt_hit["y"] + opt_hit["h"] / 2), "delivery_mode": "foreground"})
+                selected_option = opt_hit["text"]
+                time.sleep(0.35)
+
+    return {
+        "ok": True,
+        "pid": pid,
+        "editor_window_id": wid,
+        "engine": "winrt_ocr",
+        "clip": selected[0]["label"],
+        "clips": [c["label"] for c in selected],
+        "clip_count": len(selected),
+        "panel": panel_used,
+        "tab": sub_tab,
+        "toggled": hit["text"],
+        "was_checked": was_checked,
+        "desired_state": desired_state,
+        "action": action_taken,
+        "option": selected_option,
+    }
 
 
 def _toggle_right_panel_group(
@@ -1168,32 +1671,55 @@ def _toggle_right_panel_group(
     selector_name: str | None,
     option_label: str | None,
     wait_sec: float,
+    panel_key: str = "screen",
+    clips_csv: str | None = None,
+    exclude_csv: str | None = None,
+    desired_state: str = "on",
 ) -> dict[str, Any]:
     pid, ed_win = _require_editor_window(draft_name, wait_sec=wait_sec)
     wid = ed_win["window_id"]
-    chosen = _select_video_clip(pid, ed_win, clip_filter, clip_index)
-    _select_right_main_panel(pid, ed_win, "video_screen")
+    selected = _select_video_clips(
+        pid,
+        ed_win,
+        clip_filter=clip_filter,
+        clips_csv=clips_csv,
+        exclude_csv=exclude_csv,
+        clip_index=clip_index,
+    )
+    panel_used = _select_right_main_panel(pid, ed_win, panel_key)
 
-    # 2. Switch to requested right-panel sub-tab (base / keying / mask / beauty)
+    # 2. Switch to requested right-panel sub-tab (e.g. base / keying / mask / beauty / vc / effects)
+    panel_shot = os.path.join(tempfile.gettempdir(), f"jy_panel_{wid}.png")
     st = cua_call(
         "get_window_state",
         {
             "pid": pid,
             "window_id": wid,
             "tree_format": "elements",
-            "max_elements": 400,
+            "max_elements": 450,
             "include_screenshot": True,
             "max_image_dimension": 0,
-            "screenshot_out_file": os.path.join(tempfile.gettempdir(), f"jy_panel_{wid}.png"),
+            "screenshot_out_file": panel_shot,
         },
     )
-    tab_label = f"automation_VESettingPanelSubTabControl:{sub_tab}"
+    if IS_WIN and not (st.get("observations") or []):
+        return _toggle_right_panel_group_win_ocr(
+            pid,
+            ed_win,
+            selected,
+            panel_used=panel_used,
+            sub_tab=sub_tab,
+            group_name=group_name,
+            option_label=option_label,
+            desired_state=desired_state,
+        )
+    tab_label = sub_tab if sub_tab.startswith("automation_VESettingPanelSubTabControl:") else f"automation_VESettingPanelSubTabControl:{sub_tab}"
     tab_obs = next((o for o in (st.get("observations") or []) if o.get("label") == tab_label), None)
     if tab_obs:
         click_frame_center(pid, ed_win, tab_obs["frame"], delivery_mode="background")
         time.sleep(0.45)
 
-    # 3. Scroll right inspector until group_name (exact or substring) is inside visible viewport y in [150, 470]
+    # 3. Scroll right inspector until group_name (exact or substring) is inside visible viewport y in [140, 470]
     bounds = ed_win["bounds"]
     sx = (st.get("screenshot_width") or bounds["width"]) / bounds["width"]
     sy = (st.get("screenshot_height") or bounds["height"]) / bounds["height"]
@@ -1207,7 +1733,9 @@ def _toggle_right_panel_group(
     group_obs = None
     seen_groups: list[str] = []
     for _ in range(10):
-        st_cur = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 400, "include_screenshot": False})
+        if _FG_ACTIVATED_ONCE:
+            check_focus_guard(stage=f"scroll_to_{group_name}")
+        st_cur = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 450, "include_screenshot": False})
         obs_cur = st_cur.get("observations") or []
         for o in obs_cur:
             lbl = o.get("label") or ""
@@ -1219,7 +1747,7 @@ def _toggle_right_panel_group(
             cand = next((o for o in obs_cur if g_low in (o.get("label") or "").lower() and (o.get("frame") or {}).get("x", 0) > bounds["x"] + bounds["width"] - 360), None)
         if cand:
             gy = cand["frame"]["y"] - bounds["y"]
-            if 150 <= gy <= 470:
+            if 140 <= gy <= 470:
                 group_obs = cand
                 break
             direction = "down" if gy > 470 else "up"
@@ -1229,14 +1757,43 @@ def _toggle_right_panel_group(
         time.sleep(0.35)
 
     if not group_obs:
-        raise UIError(f"Group {group_name!r} not found in right inspector ({sub_tab}); seen: {seen_groups[:25]}")
+        raise UIError(f"Group {group_name!r} not found in right inspector ({panel_used}/{sub_tab}); seen: {seen_groups[:25]}")
 
-    click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=8.0, delivery_mode="background")
-    time.sleep(0.8)
+    # 4. Idempotent state check before clicking (prevents accidentally toggling OFF an already-enabled switch)
+    chk_shot = os.path.join(tempfile.gettempdir(), f"jy_chk_{wid}.png")
+    st_chk = cua_call(
+        "get_window_state",
+        {
+            "pid": pid,
+            "window_id": wid,
+            "include_accessibility_tree": False,
+            "include_screenshot": True,
+            "max_image_dimension": 0,
+            "screenshot_out_file": chk_shot,
+        },
+    )
+    sx_c = (st_chk.get("screenshot_width") or bounds["width"]) / bounds["width"]
+    sy_c = (st_chk.get("screenshot_height") or bounds["height"]) / bounds["height"]
+    was_checked = _is_checkbox_checked_in_png(chk_shot, bounds, sx_c, sy_c, group_obs["frame"])
+
+    action_taken = "toggled"
+    should_click = True
+    if desired_state == "on" and was_checked is True:
+        should_click = False
+        action_taken = "already_on"
+    elif desired_state == "off" and was_checked is False:
+        should_click = False
+        action_taken = "already_off"
+
+    if should_click:
+        click_mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
+        click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=10.0, delivery_mode=click_mode)
+        time.sleep(0.8)
+        action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
 
     selected_option = None
-    if option_label:
-        st_after = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 400, "include_screenshot": False})
+    if option_label and desired_state != "off":
+        st_after = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 450, "include_screenshot": False})
         obs_after = st_after.get("observations") or []
         sel = None
         if selector_name:
@@ -1258,9 +1815,15 @@ def _toggle_right_panel_group(
         "ok": True,
         "pid": pid,
         "editor_window_id": wid,
-        "clip": chosen["label"],
+        "clip": selected[0]["label"],
+        "clips": [c["label"] for c in selected],
+        "clip_count": len(selected),
+        "panel": panel_used,
         "tab": sub_tab,
         "toggled": group_obs["label"],
+        "was_checked": was_checked,
+        "desired_state": desired_state,
+        "action": action_taken,
         "option": selected_option,
     }
 
@@ -1275,6 +1838,10 @@ def cmd_stabilize(args: argparse.Namespace) -> int:
         selector_name="automationantiShakingTypeSelector",
         option_label=args.level,
         wait_sec=args.wait,
+        panel_key="screen",
+        clips_csv=getattr(args, "clips", None),
+        exclude_csv=getattr(args, "exclude", None),
+        desired_state=getattr(args, "state", "on"),
     )
     res["level"] = res.pop("option")
     return _emit(res)
@@ -1345,6 +1912,24 @@ def _select_right_main_panel(pid: int, ed_win: dict[str, Any], panel_key: str) -
             },
         )
         obs = st.get("observations") or []
+        if IS_WIN and not obs:
+            # Windows 11.9+ Qt6Quick OCR fallback for switching right main panels (画面/音频/变速/动画/调整)
+            st_ocr, ocr_items, _ = _win_ocr_window(pid, wid)
+            sw = float(st_ocr.get("screenshot_width") or bounds["width"] or 1920)
+            sh = float(st_ocr.get("screenshot_height") or bounds["height"] or 1080)
+            cands = WIN_PANEL_LABELS.get(target_lbl, (panel_key.strip(),))
+            hit = next(
+                (it for it in ocr_items if it["x"] >= sw * 0.68 and it["y"] <= sh * 0.14 and any(c in it["text"] for c in cands)),
+                None,
+            )
+            if not hit:
+                raise UIError(f"Windows OCR did not find right main panel {target_lbl!r} ({cands}); top-right texts: {[it['text'] for it in ocr_items if it['x'] >= sw * 0.68 and it['y'] <= sh * 0.16]}")
+            mode = "foreground" if _FG_ACTIVATED_ONCE else "background"
+            if mode == "foreground":
+                check_focus_guard(stage=f"win_panel_{target_lbl}")
+            cua_call("click", {"pid": pid, "window_id": wid, "x": int(hit["x"] + hit["w"] / 2), "y": int(hit["y"] + hit["h"] / 2), "delivery_mode": mode})
+            time.sleep(0.55)
+            return target_lbl
         tab = next((o for o in obs if o.get("label") == target_lbl), None)
         if not tab:
             avail = [o["label"] for o in obs if (o.get("label") or "").startswith("video_")]
@@ -1531,8 +2116,16 @@ def cmd_set_param(args: argparse.Namespace) -> int:
     bounds = ed_win["bounds"]
     right_x = bounds["x"] + bounds["width"] - 380
 
-    # 1. Select timeline clip (with video-panel verification)
-    chosen = _select_video_clip(pid, ed_win, args.clip, args.index)
+    # 1. Select one or multiple timeline clips (multi-select supported via --clips / --exclude)
+    selected = _select_video_clips(
+        pid,
+        ed_win,
+        clip_filter=args.clip,
+        clips_csv=getattr(args, "clips", None),
+        exclude_csv=getattr(args, "exclude", None),
+        clip_index=args.index,
+    )
+    chosen = selected[0]
 
     # 2. Switch main right panel & optional sub-tab
     panel_used = _select_right_main_panel(pid, ed_win, args.panel)
@@ -1546,7 +2139,7 @@ def cmd_set_param(args: argparse.Namespace) -> int:
         click_frame_center(pid, ed_win, sub_obs["frame"], delivery_mode="background")
         time.sleep(0.55)
 
-    # 3. Optional vertical scroll so top of panel starts clean, then locate SpinBox up-button
+    # 3. Locate SpinBox up-button, then target the numeric input field immediately to its left (NEVER step with up/down arrows)
     st_shot = cua_call(
         "get_window_state",
         {
@@ -1573,46 +2166,78 @@ def cmd_set_param(args: argparse.Namespace) -> int:
 
     target_up = None
     matched_label = None
-    if args.label:
-        lbl_low = args.label.strip().lower()
-        anchor = next(
-            (o for o in obs if (o.get("frame") or {}).get("x", 0) > right_x - 30 and lbl_low in (o.get("label") or "").lower()),
-            None,
-        )
-        if not anchor:
-            raise UIError(f"Label {args.label!r} not found in visible right panel ({panel_used}/{args.tab}). Run `inspect-ui --region right` first.")
-        ay = anchor["frame"]["y"]
-        same_row = [u for u in ups if abs(u["frame"]["y"] - ay) <= 14]
-        if not same_row:
-            raise UIError(f"No SpinBox up-button aligned with {anchor['label']!r} (y={round(ay - bounds['y'], 1)})")
-        same_row.sort(key=lambda u: abs(u["frame"]["x"] - (anchor["frame"]["x"] + anchor["frame"]["w"])))
-        target_up = same_row[0]
-        matched_label = anchor["label"]
+    cx = cy = 0
+
+    if IS_WIN and not ups:
+        # Windows 11.9+ Qt6Quick OCR fallback: directly locate numeric input box on right panel (NEVER click ▲/▼)
+        st_ocr, ocr_items, _ = _win_ocr_window(pid, wid)
+        sw = float(st_ocr.get("screenshot_width") or bounds["width"] or 1920)
+        sh = float(st_ocr.get("screenshot_height") or bounds["height"] or 1080)
+        right_items = [it for it in ocr_items if it["x"] >= sw * 0.70 and sh * 0.10 <= it["y"] <= sh * 0.60]
+        num_boxes = [it for it in right_items if _is_numeric_like(it["text"]) and it["x"] >= sw * 0.84]
+        num_boxes.sort(key=lambda it: (round(it["y"] / 10.0), it["x"]))
+        if not num_boxes:
+            raise UIError(f"Windows OCR found no numeric SpinBox fields in {panel_used}/{args.tab}; right texts: {[it['text'] for it in right_items[:25]]}")
+        if args.label:
+            lbl_low = args.label.strip().lower()
+            anchor = next((it for it in right_items if lbl_low in it["text"].lower() and not _is_numeric_like(it["text"])), None)
+            if not anchor:
+                raise UIError(f"Windows OCR did not find label {args.label!r} in {panel_used}/{args.tab}; visible: {[it['text'] for it in right_items[:25]]}")
+            same_row = [nb for nb in num_boxes if abs(nb["y"] - anchor["y"]) <= 22]
+            if not same_row:
+                raise UIError(f"Windows OCR found label {anchor['text']!r} but no adjacent numeric input box on the same row.")
+            same_row.sort(key=lambda nb: nb["x"])
+            nb_hit = same_row[0]
+            matched_label = anchor["text"]
+        else:
+            if args.slot < 0 or args.slot >= len(num_boxes):
+                raise UIError(f"--slot {args.slot} out of range for Windows OCR numeric boxes (found {len(num_boxes)})")
+            nb_hit = num_boxes[args.slot]
+            matched_label = f"win_ocr_slot:{args.slot}"
+        cx = int(nb_hit["x"] + nb_hit["w"] / 2)
+        cy = int(nb_hit["y"] + nb_hit["h"] / 2)
+        u_frame = {"x": bounds["x"] + (cx + 22.0) / sx, "y": bounds["y"] + (cy - 6.0) / sy}
     else:
-        if args.slot < 0 or args.slot >= len(ups):
-            raise UIError(f"--slot {args.slot} out of range (found {len(ups)} visible SpinBox(es) in {panel_used}/{args.tab})")
-        target_up = ups[args.slot]
-        matched_label = f"slot:{args.slot}"
+        if args.label:
+            lbl_low = args.label.strip().lower()
+            anchor = next(
+                (o for o in obs if (o.get("frame") or {}).get("x", 0) > right_x - 30 and lbl_low in (o.get("label") or "").lower()),
+                None,
+            )
+            if not anchor:
+                raise UIError(f"Label {args.label!r} not found in visible right panel ({panel_used}/{args.tab}). Run `inspect-ui --region right` first.")
+            ay = anchor["frame"]["y"]
+            same_row = [u for u in ups if abs(u["frame"]["y"] - ay) <= 14]
+            if not same_row:
+                raise UIError(f"No SpinBox up-button aligned with {anchor['label']!r} (y={round(ay - bounds['y'], 1)})")
+            same_row.sort(key=lambda u: abs(u["frame"]["x"] - (anchor["frame"]["x"] + anchor["frame"]["w"])))
+            target_up = same_row[0]
+            matched_label = anchor["label"]
+        else:
+            if args.slot < 0 or args.slot >= len(ups):
+                raise UIError(f"--slot {args.slot} out of range (found {len(ups)} visible SpinBox(es) in {panel_used}/{args.tab})")
+            target_up = ups[args.slot]
+            matched_label = f"slot:{args.slot}"
 
-    # 4. Pure-background double-click + clear + per-key press_key (zero foreground steal when hidden in virtual display)
-    u_frame = target_up["frame"]
-    cx = int(round((u_frame["x"] - 22.0 - bounds["x"]) * sx))
-    cy = int(round((u_frame["y"] + 6.0 - bounds["y"]) * sy))
+        # 4. Direct numeric input box entry (double-click box 22pt left of upButton -> select all -> type exact value -> Return)
+        u_frame = target_up["frame"]
+        cx = int(round((u_frame["x"] - 22.0 - bounds["x"]) * sx))
+        cy = int(round((u_frame["y"] + 6.0 - bounds["y"]) * sy))
 
-    orig_front = _frontmost_app()
     before_val = None
     after_val = None
     verified = False
 
     if args.verify:
-        # Optional exact readback via foreground clipboard check (restores clipboard & frontmost app)
+        # Exact readback via foreground clipboard check (protected by Focus-Guard: never steals focus back if user switches away)
         saved_clip = _pbpaste()
         try:
-            activate_app(pid, settle=0.3)
+            ensure_jianying_frontmost(pid, stage="set_param_verify_start", settle=0.3)
             sentinel = f"__JY_PROBE_{os.getpid()}__"
             _pbcopy(sentinel)
             focused_ok = False
             for offset_x in (22.0, 30.0, 16.0):
+                check_focus_guard(stage="set_param_focus_probe")
                 cx_try = int(round((u_frame["x"] - offset_x - bounds["x"]) * sx))
                 cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx_try, "y": cy, "delivery_mode": "foreground"})
                 time.sleep(0.22)
@@ -1626,12 +2251,14 @@ def cmd_set_param(args: argparse.Namespace) -> int:
                     break
             if not focused_ok:
                 raise UIError(f"SpinBox numeric field did not focus for {matched_label!r} (aborted safely)")
+            check_focus_guard(stage="set_param_type_value")
             cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": "foreground"}, allow_fail=True)
             time.sleep(0.08)
             cua_call("type_text", {"pid": pid, "window_id": wid, "text": str(args.value), "delivery_mode": "foreground"})
             time.sleep(0.12)
             cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"})
             time.sleep(0.35)
+            check_focus_guard(stage="set_param_readback")
             _pbcopy(sentinel)
             cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "foreground"})
             time.sleep(0.2)
@@ -1642,32 +2269,29 @@ def cmd_set_param(args: argparse.Namespace) -> int:
             cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"}, allow_fail=True)
         finally:
             _pbcopy(saved_clip)
-            _restore_frontmost_app(orig_front)
         if after_val is not None and _is_numeric_like(after_val) and _is_numeric_like(str(args.value)):
             def _num(s: str) -> float:
                 return float(s.strip().replace("%", "").replace("°", "").replace("x", "").replace("X", "").replace("dB", "").replace("s", "").strip())
             verified = abs(_num(after_val) - _num(str(args.value))) <= 0.15
     else:
-        # Pure background mode: double_click + Cmd+A + clear backspaces + per-key digits + return, then restore frontmost
-        try:
-            cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "background"})
-            time.sleep(0.18)
-            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "background"}, allow_fail=True)
-            time.sleep(0.06)
-            for _ in range(6):
-                cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": "background"}, allow_fail=True)
-                time.sleep(0.02)
-            for _ in range(4):
-                cua_call("press_key", {"pid": pid, "window_id": wid, "key": "delete", "delivery_mode": "background"}, allow_fail=True)
-                time.sleep(0.02)
-            for ch in str(args.value).strip():
-                key_name = {"-": "minus", ".": "period"}.get(ch, ch)
-                cua_call("press_key", {"pid": pid, "window_id": wid, "key": key_name, "delivery_mode": "background"})
-                time.sleep(0.04)
-            cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "background"})
-            time.sleep(0.35)
-        finally:
-            _restore_frontmost_app(orig_front)
+        # Direct SpinBox typing without stealing focus (or under Focus-Guard if already in foreground multi-select)
+        mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
+        if mode == "foreground":
+            check_focus_guard(stage="set_param_direct_input")
+        cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": mode})
+        time.sleep(0.18)
+        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": mode}, allow_fail=True)
+        time.sleep(0.06)
+        cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": mode}, allow_fail=True)
+        time.sleep(0.05)
+        for ch in str(args.value).strip():
+            if mode == "foreground":
+                check_focus_guard(stage="set_param_typing")
+            key_name = {"-": "minus", ".": "period"}.get(ch, ch)
+            cua_call("press_key", {"pid": pid, "window_id": wid, "key": key_name, "delivery_mode": mode})
+            time.sleep(0.03)
+        cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": mode})
+        time.sleep(0.35)
 
     return _emit(
         {
@@ -1675,10 +2299,12 @@ def cmd_set_param(args: argparse.Namespace) -> int:
             "pid": pid,
             "editor_window_id": wid,
             "clip": chosen["label"],
+            "clips": [c["label"] for c in selected],
+            "clip_count": len(selected),
             "panel": panel_used,
             "tab": args.tab,
             "target_control": matched_label,
-            "mode": "foreground_verified" if args.verify else "background",
+            "mode": "foreground_verified" if args.verify else ("foreground_batch" if len(selected) > 1 else "background"),
             "before": before_val,
             "requested": str(args.value),
             "after": after_val,
@@ -1697,6 +2323,10 @@ def cmd_toggle_panel(args: argparse.Namespace) -> int:
         selector_name=args.selector,
         option_label=args.option,
         wait_sec=args.wait,
+        panel_key=getattr(args, "panel", "screen"),
+        clips_csv=getattr(args, "clips", None),
+        exclude_csv=getattr(args, "exclude", None),
+        desired_state=getattr(args, "state", "on"),
     )
     return _emit(res)
 
@@ -2313,9 +2943,10 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Zero-token local CLI bridge for JianYing Pro (macOS) via cua-driver.")
+    p = argparse.ArgumentParser(description="Zero-token local CLI bridge for JianYing Pro (macOS/Windows) via cua-driver.")
     p.add_argument("--session", help="Reuse a persistent cua-driver session (e.g. jianying-work) without ending it on exit.")
-    p.add_argument("--allow-foreground", action="store_true", help="Explicitly authorize bringing JianyingPro to foreground when needed (default: strictly disabled to never steal focus).")
+    p.add_argument("--allow-foreground", action="store_true", help="Explicitly authorize bringing JianyingPro to foreground once at start (default: strictly disabled).")
+    p.add_argument("--no-focus-guard", action="store_true", help="Disable auto-pause when the user switches foreground away from JianyingPro (NOT recommended).")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_st = sub.add_parser("status", help="Inspect JianyingPro running state and visible drafts.")
@@ -2357,10 +2988,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--quit-after", action="store_true", help="Gracefully stop JianyingPro after export completes.")
     p_ex.set_defaults(func=cmd_export)
 
-    p_st2 = sub.add_parser("stabilize", help="Select a timeline video clip and toggle native AI stabilization (防抖).")
+    p_st2 = sub.add_parser("stabilize", help="Select one or multiple timeline video clips (Cmd+click batch) and enable native AI stabilization (防抖) idempotently.")
     p_st2.add_argument("--draft", help="Optional draft name to open first.")
-    p_st2.add_argument("--clip", help="Substring match on clip filename (MTLSVideoP:<name>).")
-    p_st2.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip is omitted.")
+    p_st2.add_argument("--clip", help="Substring match on a single clip filename (MTLSVideoP:<name>).")
+    p_st2.add_argument("--clips", help="Comma-separated clip substrings or 'all' for one-shot Cmd/Ctrl+click multi-select batch stabilization.")
+    p_st2.add_argument("--exclude", help="Comma-separated clip substrings to exclude when using --clips.")
+    p_st2.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip/--clips are omitted.")
+    p_st2.add_argument("--state", choices=["on", "off", "toggle"], default="on", help="Idempotent desired checkbox state (default: on; skips click if already checked).")
     p_st2.add_argument("--level", help="Optional stabilization level option label (e.g. 推荐 / 最小裁剪 / 最稳定).")
     p_st2.add_argument("--wait", type=float, default=25.0)
     p_st2.set_defaults(func=cmd_stabilize)
@@ -2406,26 +3040,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--wait", type=float, default=25.0)
     p_add.set_defaults(func=cmd_add_resource)
 
-    p_tp = sub.add_parser("toggle-panel", help="Universal right-inspector native toggle (stabilization, denoise, super-res, deflicker, etc.).")
+    p_tp = sub.add_parser("toggle-panel", help="Universal right-inspector native toggle with batch multi-select & idempotent on/off state check.")
     p_tp.add_argument("--group", required=True, help="Group automation label or substring (see references/ui-index.md).")
-    p_tp.add_argument("--clip", help="Substring match on timeline video clip filename.")
-    p_tp.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip is omitted.")
-    p_tp.add_argument("--tab", default="base", help="Right-panel sub-tab: base, keying, mask, beauty (default: base).")
+    p_tp.add_argument("--panel", default="screen", help="Main right panel: screen/画面, audio/音频, speed/变速, adjust/调节 (default: screen).")
+    p_tp.add_argument("--clip", help="Substring match on a single timeline video clip filename.")
+    p_tp.add_argument("--clips", help="Comma-separated clip substrings or 'all' for batch multi-select.")
+    p_tp.add_argument("--exclude", help="Comma-separated clip substrings to exclude when using --clips.")
+    p_tp.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip/--clips are omitted.")
+    p_tp.add_argument("--tab", default="base", help="Right-panel sub-tab: base, keying, mask, beauty, vc, effects (default: base).")
+    p_tp.add_argument("--state", choices=["on", "off", "toggle"], default="on", help="Idempotent desired checkbox state (default: on).")
     p_tp.add_argument("--selector", help="Optional selector label for picking an option after toggling.")
     p_tp.add_argument("--option", help="Optional dropdown option label to select after toggling.")
     p_tp.add_argument("--draft", help="Optional draft name to open first.")
     p_tp.add_argument("--wait", type=float, default=25.0)
     p_tp.set_defaults(func=cmd_toggle_panel)
 
-    p_sp = sub.add_parser("set-param", help="Set exact numeric value in any right-panel SpinBox via background key input (or --verify readback).")
+    p_sp = sub.add_parser("set-param", help="Set exact numeric value by typing directly into the SpinBox input field (never stepping ▲/▼ arrows); supports batch --clips.")
     p_sp.add_argument("--panel", default="screen", help="Main right panel: screen/画面, audio/音频, speed/变速, animation/动画, adjust/调节.")
     p_sp.add_argument("--tab", help="Optional sub-tab (e.g. base, beauty, keying, hsl, curve, conventional_shifting).")
     p_sp.add_argument("--label", help="Row automation label or numeric ID (e.g. automationrotateSpinBox, videoSpeedSpinBox, 7408076339699322112).")
     p_sp.add_argument("--slot", type=int, default=0, help="0-based visible SpinBox slot index (from `inspect-ui --region right`) when --label is omitted.")
-    p_sp.add_argument("--value", required=True, help="Exact numeric value to type (e.g. 125, 1.5, -12, 30).")
-    p_sp.add_argument("--verify", action="store_true", help="Enable clipboard readback verification (briefly focuses window).")
-    p_sp.add_argument("--clip", help="Substring match on timeline video clip filename.")
-    p_sp.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip is omitted.")
+    p_sp.add_argument("--value", required=True, help="Exact numeric value to type directly into the input box (e.g. 0.1, 0.2, 125, 1.5, -12).")
+    p_sp.add_argument("--verify", action="store_true", help="Enable clipboard readback verification (protected by Focus-Guard).")
+    p_sp.add_argument("--clip", help="Substring match on a single timeline video clip filename.")
+    p_sp.add_argument("--clips", help="Comma-separated clip substrings or 'all' for batch multi-select.")
+    p_sp.add_argument("--exclude", help="Comma-separated clip substrings to exclude when using --clips.")
+    p_sp.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip/--clips are omitted.")
     p_sp.add_argument("--draft", help="Optional draft name to open first.")
     p_sp.add_argument("--wait", type=float, default=25.0)
     p_sp.set_defaults(func=cmd_set_param)
@@ -2434,19 +3074,32 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    global SESSION, KEEP_SESSION, ALLOW_FOREGROUND
+    global SESSION, KEEP_SESSION, ALLOW_FOREGROUND, FOCUS_GUARD, _FG_ACTIVATED_ONCE
     parser = build_parser()
     args = parser.parse_args()
     ALLOW_FOREGROUND = bool(getattr(args, "allow_foreground", False))
+    FOCUS_GUARD = not bool(getattr(args, "no_focus_guard", False))
+    _FG_ACTIVATED_ONCE = False
     if getattr(args, "session", None):
         SESSION = args.session
         KEEP_SESSION = True
     try:
         return args.func(args)
+    except FocusYieldedError as exc:
+        return _emit(
+            {
+                "ok": False,
+                "paused": True,
+                "reason": "user_left_foreground",
+                "frontmost": exc.frontmost,
+                "stage": exc.stage,
+                "error": str(exc),
+            },
+            code=2,
+        )
     except Exception as exc:
         return _emit({"ok": False, "error": str(exc)}, code=1)
     finally:
-        # Cleanly end ephemeral CLI session; keep persistent virtual-display sessions alive until `stop`
         if not KEEP_SESSION and (Path(CUA_BIN).exists() or shutil.which(CUA_BIN)):
             if subprocess.run([CUA_BIN, "status"], capture_output=True).returncode == 0:
                 cua_call("end_session", {}, allow_fail=True)
