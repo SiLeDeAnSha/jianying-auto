@@ -75,7 +75,9 @@ SESSION = f"jianying-ui-{os.getpid()}"
 KEEP_SESSION = False
 ALLOW_FOREGROUND = False
 FOCUS_GUARD = True
+FOCUS_GUARD_MOUSE_DRIFT_PX = 40.0
 _FG_ACTIVATED_ONCE = False
+_LAST_SCRIPT_CURSOR_PX: tuple[float, float] | None = None
 PERSISTENT_SESSION_NAME = "jianying-work"
 _CURSOR_HIDDEN_SESSIONS: set[str] = set()
 
@@ -192,23 +194,94 @@ class UIError(RuntimeError):
 
 
 class FocusYieldedError(UIError):
-    """Raised when the user leaves JianyingPro foreground so automation pauses immediately without stealing focus."""
+    """Raised when the user leaves JianyingPro foreground or manually moves the mouse so automation pauses immediately."""
 
-    def __init__(self, frontmost: str, stage: str = ""):
+    def __init__(
+        self,
+        frontmost: str,
+        stage: str = "",
+        *,
+        reason: str = "user_left_foreground",
+        drift_px: float | None = None,
+        completed: list[str] | None = None,
+        remaining: list[str] | None = None,
+    ):
         self.frontmost = frontmost or "unknown"
         self.stage = stage
-        msg = f"Paused automatically because user switched foreground away from JianyingPro (frontmost={self.frontmost!r}, stage={stage!r})."
+        self.reason = reason
+        self.drift_px = drift_px
+        self.completed = list(completed) if completed else []
+        self.remaining = list(remaining) if remaining else []
+        if reason == "user_moved_mouse":
+            msg = f"Paused automatically because user manually moved the mouse (drift={drift_px}px > {FOCUS_GUARD_MOUSE_DRIFT_PX}px, stage={stage!r})."
+        else:
+            msg = f"Paused automatically because user switched foreground away from JianyingPro (frontmost={self.frontmost!r}, stage={stage!r})."
         super().__init__(msg)
 
 
-def check_focus_guard(stage: str = "") -> None:
-    """Pause immediately if FOCUS_GUARD is active and JianyingPro is no longer the frontmost app."""
+def _get_cursor_xy() -> tuple[float, float] | None:
+    """Read current OS cursor position via cua-driver (~5ms); returns None if unavailable (e.g. SSH Session 0)."""
+    try:
+        res = cua_call("get_cursor_position", {}, allow_fail=True)
+        if not isinstance(res, dict):
+            return None
+        x = res.get("x")
+        y = res.get("y")
+        if x is None or y is None:
+            pos = res.get("position") or res.get("cursor") or {}
+            if isinstance(pos, dict):
+                x, y = pos.get("x"), pos.get("y")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            return (float(x), float(y))
+    except Exception:
+        pass
+    return None
+
+
+def _record_script_cursor() -> None:
+    """Remember where the script left the OS pointer after a foreground pointer action."""
+    global _LAST_SCRIPT_CURSOR_PX
+    if not (ALLOW_FOREGROUND and FOCUS_GUARD):
+        return
+    xy = _get_cursor_xy()
+    if xy is not None:
+        _LAST_SCRIPT_CURSOR_PX = xy
+
+
+def check_focus_guard(
+    stage: str = "",
+    *,
+    completed: list[str] | None = None,
+    remaining: list[str] | None = None,
+) -> None:
+    """Pause immediately if user switched foreground away from JianyingPro OR manually moved the mouse > 40px."""
     if not FOCUS_GUARD:
         return
     if not _is_jianying_frontmost():
         name, bid = _frontmost_app_info()
         label = f"{name} ({bid})" if (name and bid) else (name or bid or "other app")
-        raise FocusYieldedError(frontmost=label, stage=stage)
+        raise FocusYieldedError(
+            frontmost=label,
+            stage=stage,
+            reason="user_left_foreground",
+            completed=completed,
+            remaining=remaining,
+        )
+    if _LAST_SCRIPT_CURSOR_PX is not None:
+        cur_xy = _get_cursor_xy()
+        if cur_xy is not None:
+            dx = cur_xy[0] - _LAST_SCRIPT_CURSOR_PX[0]
+            dy = cur_xy[1] - _LAST_SCRIPT_CURSOR_PX[1]
+            dist = (dx * dx + dy * dy) ** 0.5
+            if dist > FOCUS_GUARD_MOUSE_DRIFT_PX:
+                raise FocusYieldedError(
+                    frontmost="JianyingPro",
+                    stage=stage,
+                    reason="user_moved_mouse",
+                    drift_px=round(dist, 1),
+                    completed=completed,
+                    remaining=remaining,
+                )
 
 
 def ensure_jianying_frontmost(pid: int, *, stage: str = "", settle: float = 0.45) -> None:
@@ -222,7 +295,7 @@ def ensure_jianying_frontmost(pid: int, *, stage: str = "", settle: float = 0.45
     activate_app(pid, settle=settle)
 
 
-def _is_checkbox_checked_in_png(
+def _inspect_checkbox_in_png(
     png_path: str,
     bounds: dict[str, float],
     sx: float,
@@ -230,8 +303,8 @@ def _is_checkbox_checked_in_png(
     frame: dict[str, float],
     *,
     pixel_box: tuple[int, int, int, int] | None = None,
-) -> bool | None:
-    """Zero-dependency PNG pixel check for JianYing's cyan checked checkbox vs dark-gray unchecked box (macOS & Windows)."""
+) -> tuple[bool | None, tuple[float, float] | None, int]:
+    """Zero-dependency PNG cyan checkbox detector returning (is_checked, cyan_centroid_px, cyan_count)."""
     import struct
     import zlib
 
@@ -239,7 +312,7 @@ def _is_checkbox_checked_in_png(
         with open(png_path, "rb") as f:
             data = f.read()
         if data[:8] != b"\x89PNG\r\n\x1a\n":
-            return None
+            return None, None, 0
         pos = 8
         idat = bytearray()
         w = h = color_type = 0
@@ -255,7 +328,7 @@ def _is_checkbox_checked_in_png(
             elif ctype == b"IEND":
                 break
         if color_type not in (2, 6) or w <= 0 or h <= 0:
-            return None
+            return None, None, 0
         raw = zlib.decompress(bytes(idat))
         bpp = 4 if color_type == 6 else 3
         stride = w * bpp
@@ -273,11 +346,13 @@ def _is_checkbox_checked_in_png(
             y0 = max(0, int((ry - 4.0) * sy))
             y1 = min(h, int((ry + max(frame.get("h", 22.0), 22.0) + 18.0) * sy))
         if x1 <= x0 or y1 <= y0:
-            return None
+            return None, None, 0
 
         prev = bytearray(stride)
         idx = 0
         cyan = 0
+        sum_x = 0.0
+        sum_y = 0.0
         total = 0
         for y in range(y1):
             ft = raw[idx]
@@ -309,12 +384,28 @@ def _is_checkbox_checked_in_png(
                     total += 1
                     if g > 135 and b > 140 and (g - r) > 45:
                         cyan += 1
+                        sum_x += x
+                        sum_y += y
             prev = row
         if total == 0:
-            return None
-        return cyan >= 25
+            return None, None, 0
+        centroid = (round(sum_x / cyan, 2), round(sum_y / cyan, 2)) if cyan > 0 else None
+        return (cyan >= 25), centroid, cyan
     except Exception:
-        return None
+        return None, None, 0
+
+
+def _is_checkbox_checked_in_png(
+    png_path: str,
+    bounds: dict[str, float],
+    sx: float,
+    sy: float,
+    frame: dict[str, float],
+    *,
+    pixel_box: tuple[int, int, int, int] | None = None,
+) -> bool | None:
+    checked, _, _ = _inspect_checkbox_in_png(png_path, bounds, sx, sy, frame, pixel_box=pixel_box)
+    return checked
 
 
 POPUP_TITLE_KEYWORDS = ("版本更新", "数据图表", "更新", "升级", "VIP", "会员", "公告", "活动", "提示")
@@ -648,11 +739,14 @@ def click_frame_center(
         cy = int(round((pt_y - bounds["y"]) * sy))
         if delivery_mode == "foreground":
             ensure_jianying_frontmost(pid, stage="click_frame_center")
+            check_focus_guard(stage="click_frame_center")
         res = cua_call(
             "click",
             {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": delivery_mode},
             allow_fail=True,
         )
+        if delivery_mode == "foreground" and not res.get("code") and not res.get("refusal"):
+            _record_script_cursor()
         err_code = res.get("code") or (res.get("refusal") or {}).get("code")
         if err_code in ("px_frame_mismatch", "screenshot_context_missing") and retry == 0:
             if not ALLOW_FOREGROUND:
@@ -1688,15 +1782,20 @@ def _select_video_clips(
                 return [chosen]
         raise UIError(f"Clicked {chosen['label']!r} but right inspector did not switch to video panel (possible blocking modal or occluded timeline)")
 
-    # Multi-select path: activate JianYing at most once, then Cmd/Ctrl+click all targets with per-step Focus-Guard
+    # Multi-select path: activate JianYing at most once, then pick fastest strategy (select_all / invert_deselect / shift_range / cmd_click)
     ensure_jianying_frontmost(pid, stage="multi_select_start", settle=0.35)
     sx = (st_sel.get("screenshot_width") or bounds["width"]) / bounds["width"]
     sy = (st_sel.get("screenshot_height") or bounds["height"]) / bounds["height"]
-    for idx, c in enumerate(matched):
-        check_focus_guard(stage=f"multi_select_clip_{idx + 1}_of_{len(matched)}")
+
+    def _clip_px(c: dict[str, Any]) -> tuple[int, int]:
         f = c["frame"]
-        cx = int(round((f["x"] - bounds["x"] + f["w"] / 2.0) * sx))
-        cy = int(round((f["y"] - bounds["y"] + f["h"] / 2.0) * sy))
+        return (
+            int(round((f["x"] - bounds["x"] + f["w"] / 2.0) * sx)),
+            int(round((f["y"] - bounds["y"] + f["h"] / 2.0) * sy)),
+        )
+
+    def _fg_click_clip(c: dict[str, Any], *, modifier: list[str] | None = None) -> None:
+        cx, cy = _clip_px(c)
         params: dict[str, Any] = {
             "pid": pid,
             "window_id": wid,
@@ -1705,10 +1804,71 @@ def _select_video_clips(
             "delivery_mode": "foreground",
             "post_action_wait": "none",
         }
-        if idx > 0:
-            params["modifier"] = [PRIMARY_MOD]
+        if modifier:
+            params["modifier"] = modifier
         cua_call("click", params)
+        _record_script_cursor()
         time.sleep(0.16)
+
+    matched_ids = {id(c) for c in matched}
+    excluded_clips = [c for c in clips if id(c) not in matched_ids]
+    matched_indices = [i for i, c in enumerate(clips) if id(c) in matched_ids]
+    same_track_all = len({round(c["frame"]["y"] / 12.0) for c in clips}) == 1
+    done_labels: list[str] = []
+
+    if len(matched) == len(clips) and len(clips) >= 4:
+        # Strategy 1: select_all via Cmd/Ctrl+A (1 click + 1 hotkey for 50+ clips)
+        check_focus_guard(stage="multi_select_all", completed=[], remaining=[c["label"] for c in matched])
+        _fg_click_clip(clips[0])
+        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"})
+        time.sleep(0.35)
+    elif same_track_all and len(clips) >= 6 and len(matched) > len(clips) * 0.55 and len(excluded_clips) + 2 < len(matched):
+        # Strategy 2: invert_deselect (Cmd/Ctrl+A then Cmd/Ctrl+click only the few excluded clips)
+        check_focus_guard(stage="multi_select_invert_all", completed=[], remaining=[c["label"] for c in excluded_clips])
+        _fg_click_clip(clips[0])
+        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"})
+        time.sleep(0.3)
+        for ex_i, ex_c in enumerate(excluded_clips):
+            check_focus_guard(
+                stage=f"multi_select_deselect_{ex_i + 1}_of_{len(excluded_clips)}",
+                completed=done_labels,
+                remaining=[c["label"] for c in excluded_clips[ex_i:]],
+            )
+            _fg_click_clip(ex_c, modifier=[PRIMARY_MOD])
+            done_labels.append(f"deselected:{ex_c['label']}")
+    else:
+        # Strategy 3: decompose sorted target indices into contiguous same-track runs; Shift+click runs >= 4 clips
+        runs: list[list[dict[str, Any]]] = []
+        for idx_i in matched_indices:
+            c = clips[idx_i]
+            if runs:
+                prev_idx = clips.index(runs[-1][-1])
+                same_row = round(c["frame"]["y"] / 12.0) == round(runs[-1][-1]["frame"]["y"] / 12.0)
+                if idx_i == prev_idx + 1 and same_row:
+                    runs[-1].append(c)
+                    continue
+            runs.append([c])
+
+        first_click_done = False
+        all_labels = [c["label"] for c in matched]
+        for run in runs:
+            if len(run) >= 4:
+                rem = [lbl for lbl in all_labels if lbl not in done_labels]
+                check_focus_guard(stage=f"multi_select_shift_run_start({len(run)})", completed=done_labels, remaining=rem)
+                _fg_click_clip(run[0], modifier=[PRIMARY_MOD] if first_click_done else None)
+                first_click_done = True
+                done_labels.append(run[0]["label"])
+                check_focus_guard(stage=f"multi_select_shift_run_end({len(run)})", completed=done_labels, remaining=rem)
+                _fg_click_clip(run[-1], modifier=["shift"])
+                done_labels.extend(c["label"] for c in run[1:])
+            else:
+                for c in run:
+                    rem = [lbl for lbl in all_labels if lbl not in done_labels]
+                    check_focus_guard(stage=f"multi_select_clip_{len(done_labels) + 1}_of_{len(matched)}", completed=done_labels, remaining=rem)
+                    _fg_click_clip(c, modifier=[PRIMARY_MOD] if first_click_done else None)
+                    first_click_done = True
+                    done_labels.append(c["label"])
+
     time.sleep(0.55)
     return matched
 
@@ -1817,14 +1977,14 @@ def _toggle_right_panel_group_win_ocr(
     if not hit:
         raise UIError(f"Windows OCR did not find {group_name!r} ({keywords}) in {panel_used}/{sub_tab}; seen: {seen[:25]}")
 
-    # Check cyan checkbox pixel region immediately to the LEFT of the Chinese label text
+    # Check cyan checkbox pixel region immediately to the LEFT of the Chinese label text (returns exact centroid when ON)
     cb_box = (
         max(0, int(hit["x"] - 42)),
         max(0, int(hit["y"] - 6)),
         max(0, int(hit["x"] - 2)),
         int(hit["y"] + hit["h"] + 8),
     )
-    was_checked = _is_checkbox_checked_in_png(shot_hit, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
+    was_checked, cyan_centroid, _ = _inspect_checkbox_in_png(shot_hit, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
     should_click = True
     action_taken = "toggled"
     if desired_state == "on" and was_checked is True:
@@ -1834,14 +1994,23 @@ def _toggle_right_panel_group_win_ocr(
         should_click = False
         action_taken = "already_off"
 
+    verified_checked = was_checked
     if should_click:
         click_mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
         if click_mode == "foreground":
             check_focus_guard(stage=f"win_toggle_{group_name}")
-        cb_x = max(0, int(hit["x"] - 18))
-        cb_y = int(hit["y"] + hit["h"] / 2)
+        if was_checked is True and cyan_centroid is not None:
+            cb_x = int(round(cyan_centroid[0]))
+            cb_y = int(round(cyan_centroid[1]))
+        else:
+            cb_x = max(0, int(hit["x"] - 18))
+            cb_y = int(hit["y"] + hit["h"] / 2)
         cua_call("click", {"pid": pid, "window_id": wid, "x": cb_x, "y": cb_y, "delivery_mode": click_mode})
-        time.sleep(0.8)
+        if click_mode == "foreground":
+            _record_script_cursor()
+        time.sleep(0.75)
+        _, _, post_shot = _win_ocr_window(pid, wid)
+        verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
         action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
 
     selected_option = None
@@ -1876,10 +2045,181 @@ def _toggle_right_panel_group_win_ocr(
         "tab": sub_tab,
         "toggled": hit["text"],
         "was_checked": was_checked,
+        "verified_checked": verified_checked,
         "desired_state": desired_state,
         "action": action_taken,
         "option": selected_option,
     }
+
+
+VIP_FEATURE_GROUPS: dict[str, str] = {
+    "automationloudnessswitch": "响度统一 💎",
+    "automationdenoiseswitch": "音频降噪 💎",
+    "automationvocalbeautifygroup": "人声美化 💎",
+    "automationsoundseparationview": "声音分离 💎",
+    "automationintelligentqualitygroup": "一键画质提升 💎",
+    "automationqualityenhancegroup": "画质增强 💎",
+    "automationsuperresolutiongroup": "超清画质 💎",
+    "automationvideonoisereductiongroup": "画面降噪 💎",
+    "automationvideosmartcomplementframegroup": "智能补帧 💎",
+    "automationsmartrelightsettings": "重新打光 💎",
+    "automationeyecorrectsettingsgroup": "眼神矫正 💎",
+    "automationmouthshapedrivergroup": "口型驱动 💎",
+    "响度统一": "响度统一 💎",
+    "音频降噪": "音频降噪 💎",
+    "人声美化": "人声美化 💎",
+    "声音分离": "声音分离 💎",
+    "超清画质": "超清画质 💎",
+    "一键画质提升": "一键画质提升 💎",
+    "画质增强": "画质增强 💎",
+    "画面降噪": "画面降噪 💎",
+    "智能补帧": "智能补帧 💎",
+}
+
+
+def _mac_ocr_titlebar(png_path: str) -> list[str]:
+    """Zero-dependency macOS Vision OCR on the top titlebar strip (~6% height) for unlabeled Qt VIP banners."""
+    if not IS_MAC or not Path(png_path).exists():
+        return []
+    swift_bin = shutil.which("swift")
+    if not swift_bin:
+        return []
+    swift_code = r'''
+import Foundation
+import Vision
+import AppKit
+
+let path = CommandLine.arguments[1]
+guard let img = NSImage(contentsOfFile: path),
+      let cgFull = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(0) }
+let w = cgFull.width
+let h = cgFull.height
+let cropRect = CGRect(x: Int(Double(w) * 0.50), y: 0, width: Int(Double(w) * 0.49), height: max(60, Int(Double(h) * 0.08)))
+guard let cg = cgFull.cropping(to: cropRect) else { exit(0) }
+let req = VNRecognizeTextRequest()
+req.recognitionLanguages = ["zh-Hans", "en-US"]
+req.recognitionLevel = .accurate
+let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+try? handler.perform([req])
+for obs in (req.results ?? []) {
+    if let top = obs.topCandidates(1).first { print(top.string) }
+}
+'''
+    sf = os.path.join(tempfile.gettempdir(), "jy_mac_titlebar_ocr.swift")
+    try:
+        if not os.path.exists(sf):
+            Path(sf).write_text(swift_code, encoding="utf-8")
+        proc = subprocess.run([swift_bin, sf, png_path], capture_output=True, text=True, timeout=20)
+        if proc.returncode == 0:
+            return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _detect_vip_status(pid: int, ed_win: dict[str, Any] | None, exp_win: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read-only programmatic VIP status detection (zero clicks, zero focus steal) on macOS & Windows."""
+    free_cues = ("现在开通", "开通会员", "享新人福利", "低至", "首月", "立即开通", "续费会员", "点击登录账户")
+    vip_cues = ("黑钻vip", "svip", "尊享会员", "vip会员", "专业版会员")
+
+    evidence: list[str] = []
+    export_vip_items: list[str] = []
+    free_hits = 0
+    vip_hits = 0
+
+    def _scan_text(txt: str) -> None:
+        nonlocal free_hits, vip_hits
+        s = txt.strip()
+        if not s:
+            return
+        low = s.lower()
+        if "会员权益" in s:
+            export_vip_items.append(s)
+        if any(k in s for k in free_cues):
+            free_hits += 1
+            if s not in evidence:
+                evidence.append(s)
+        elif any(k in low for k in vip_cues) and not any(k in s for k in ("开通", "低至", "首月", "续费")):
+            vip_hits += 1
+            if s not in evidence:
+                evidence.append(s)
+
+    if ed_win:
+        wid = ed_win["window_id"]
+        bounds = ed_win["bounds"]
+        st = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 260, "include_screenshot": False}, allow_fail=True)
+        obs = (st.get("observations") or []) + (st.get("elements") or [])
+        if obs:
+            top_limit = bounds["y"] + 90.0
+            for item in obs:
+                fr = item.get("frame") or {}
+                if fr.get("y", 0) <= top_limit:
+                    for fld in ("label", "title", "value", "text"):
+                        v = item.get(fld)
+                        if isinstance(v, str):
+                            _scan_text(v)
+        if IS_WIN and free_hits == 0 and vip_hits == 0:
+            st_ocr, ocr_items, _ = _win_ocr_window(pid, wid)
+            sh = float(st_ocr.get("screenshot_height") or bounds.get("height") or 1080)
+            for it in ocr_items:
+                if it["y"] <= sh * 0.12:
+                    _scan_text(it["text"])
+
+        # macOS fallback: unlabeled Qt titlebar VIP banner ("现在开通，低至...") via native Vision OCR on top 6.5% strip
+        if IS_MAC and free_hits == 0 and vip_hits == 0:
+            vip_shot = os.path.join(tempfile.gettempdir(), f"jy_vip_{wid}.png")
+            cua_call(
+                "get_window_state",
+                {
+                    "pid": pid,
+                    "window_id": wid,
+                    "include_accessibility_tree": False,
+                    "include_screenshot": True,
+                    "max_image_dimension": 0,
+                    "screenshot_out_file": vip_shot,
+                },
+                allow_fail=True,
+            )
+            for txt in _mac_ocr_titlebar(vip_shot):
+                _scan_text(txt)
+
+    if exp_win:
+        est = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "max_elements": 260, "include_screenshot": False}, allow_fail=True)
+        eobs = (est.get("observations") or []) + (est.get("elements") or [])
+        for item in eobs:
+            for fld in ("label", "title", "value", "text"):
+                v = item.get(fld)
+                if isinstance(v, str):
+                    _scan_text(v)
+
+    if free_hits > 0:
+        status, conf, safe = "free", "high", False
+    elif vip_hits > 0:
+        status, conf, safe = "vip", "medium", True
+    else:
+        status, conf, safe = "unknown", "low", False
+
+    return {
+        "ok": True,
+        "pid": pid,
+        "vip_status": status,
+        "confidence": conf,
+        "safe_for_vip_features": safe,
+        "evidence": evidence[:10],
+        "export_vip_notices": export_vip_items[:5],
+    }
+
+
+def cmd_check_vip(args: argparse.Namespace) -> int:
+    ensure_cua_daemon()
+    pid = get_main_pid()
+    if not pid:
+        return _emit({"ok": False, "error": "JianyingPro is not running."}, code=1)
+    cur = classify_windows(pid)
+    target_win = cur["editor_window"] or cur["home_window"]
+    res = _detect_vip_status(pid, target_win, cur["export_window"])
+    res["stage"] = cur["stage"]
+    return _emit(res)
 
 
 def _toggle_right_panel_group(
@@ -1896,9 +2236,26 @@ def _toggle_right_panel_group(
     clips_csv: str | None = None,
     exclude_csv: str | None = None,
     desired_state: str = "on",
+    allow_vip: bool = False,
 ) -> dict[str, Any]:
     pid, ed_win = _require_editor_window(draft_name, wait_sec=wait_sec)
     wid = ed_win["window_id"]
+
+    # VIP pre-flight guard: block enabling known 💎 paid features on non-VIP accounts unless --allow-vip is explicitly passed
+    g_low = group_name.strip().lower()
+    vip_label = next((v for k, v in VIP_FEATURE_GROUPS.items() if k in g_low or g_low in k), None)
+    if vip_label and desired_state == "on" and not allow_vip:
+        vip_info = _detect_vip_status(pid, ed_win)
+        if vip_info.get("vip_status") == "free":
+            return {
+                "ok": False,
+                "blocked_by_vip_guard": True,
+                "feature": vip_label,
+                "group": group_name,
+                "vip_status": vip_info["vip_status"],
+                "evidence": vip_info["evidence"],
+                "error": f"Blocked enabling VIP feature {vip_label} on a non-VIP account ({vip_info['evidence']}). Pass --allow-vip to override.",
+            }
     selected = _select_video_clips(
         pid,
         ed_win,
@@ -1995,7 +2352,7 @@ def _toggle_right_panel_group(
     )
     sx_c = (st_chk.get("screenshot_width") or bounds["width"]) / bounds["width"]
     sy_c = (st_chk.get("screenshot_height") or bounds["height"]) / bounds["height"]
-    was_checked = _is_checkbox_checked_in_png(chk_shot, bounds, sx_c, sy_c, group_obs["frame"])
+    was_checked, cyan_centroid, cyan_count = _inspect_checkbox_in_png(chk_shot, bounds, sx_c, sy_c, group_obs["frame"])
 
     action_taken = "toggled"
     should_click = True
@@ -2006,10 +2363,39 @@ def _toggle_right_panel_group(
         should_click = False
         action_taken = "already_off"
 
+    verified_checked = was_checked
+    click_x_off = 28.0
+    click_y_off = 0.0
     if should_click:
         click_mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
-        click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=10.0, delivery_mode=click_mode)
-        time.sleep(0.8)
+        if was_checked is True and cyan_centroid is not None:
+            # Click the exact measured cyan checkbox centroid when turning OFF
+            click_x_off = round((cyan_centroid[0] / sx_c) + bounds["x"] - group_obs["frame"]["x"], 2)
+            click_y_off = round((cyan_centroid[1] / sy_c) + bounds["y"] - (group_obs["frame"]["y"] + group_obs["frame"]["h"] / 2.0), 2)
+        else:
+            # Verified center of JianYing 11.9+ right-inspector checkbox (+25..+36pt from AX frame left edge)
+            click_x_off = 28.0
+            click_y_off = 0.0
+        click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=click_x_off, y_offset_pt=click_y_off, delivery_mode=click_mode)
+        time.sleep(0.65)
+        # Post-click readback verification
+        post_shot = os.path.join(tempfile.gettempdir(), f"jy_chk_post_{wid}.png")
+        st_post = cua_call(
+            "get_window_state",
+            {
+                "pid": pid,
+                "window_id": wid,
+                "include_accessibility_tree": False,
+                "include_screenshot": True,
+                "max_image_dimension": 0,
+                "screenshot_out_file": post_shot,
+            },
+            allow_fail=True,
+        )
+        if os.path.exists(post_shot):
+            sx_p = (st_post.get("screenshot_width") or bounds["width"]) / bounds["width"]
+            sy_p = (st_post.get("screenshot_height") or bounds["height"]) / bounds["height"]
+            verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, sx_p, sy_p, group_obs["frame"])
         action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
 
     selected_option = None
@@ -2043,6 +2429,8 @@ def _toggle_right_panel_group(
         "tab": sub_tab,
         "toggled": group_obs["label"],
         "was_checked": was_checked,
+        "verified_checked": verified_checked,
+        "click_offset_pt": [click_x_off, click_y_off] if should_click else None,
         "desired_state": desired_state,
         "action": action_taken,
         "option": selected_option,
@@ -2548,7 +2936,10 @@ def cmd_toggle_panel(args: argparse.Namespace) -> int:
         clips_csv=getattr(args, "clips", None),
         exclude_csv=getattr(args, "exclude", None),
         desired_state=getattr(args, "state", "on"),
+        allow_vip=bool(getattr(args, "allow_vip", False)),
     )
+    if res.get("blocked_by_vip_guard"):
+        return _emit(res, code=3)
     return _emit(res)
 
 
@@ -3263,6 +3654,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Inspect JianyingPro running state and visible drafts.")
     p_st.set_defaults(func=cmd_status)
 
+    p_vip = sub.add_parser("check-vip", help="Read-only programmatic VIP status check (zero focus steal) before enabling 💎 features.")
+    p_vip.set_defaults(func=cmd_check_vip)
+
     p_rs = sub.add_parser("restart", help="Quit and relaunch JianyingPro to refresh draft list.")
     p_rs.add_argument("--wait", type=float, default=25.0, help="Seconds to wait for Home screen.")
     p_rs.set_defaults(func=cmd_restart)
@@ -3380,6 +3774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip/--clips are omitted.")
     p_tp.add_argument("--tab", default="base", help="Right-panel sub-tab: base, keying, mask, beauty, vc, effects (default: base).")
     p_tp.add_argument("--state", choices=["on", "off", "toggle"], default="on", help="Idempotent desired checkbox state (default: on).")
+    p_tp.add_argument("--allow-vip", action="store_true", help="Override VIP guard when enabling known 💎 paid features.")
     p_tp.add_argument("--selector", help="Optional selector label for picking an option after toggling.")
     p_tp.add_argument("--option", help="Optional dropdown option label to select after toggling.")
     p_tp.add_argument("--draft", help="Optional draft name to open first.")
@@ -3405,29 +3800,34 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    global SESSION, KEEP_SESSION, ALLOW_FOREGROUND, FOCUS_GUARD, _FG_ACTIVATED_ONCE
+    global SESSION, KEEP_SESSION, ALLOW_FOREGROUND, FOCUS_GUARD, _FG_ACTIVATED_ONCE, _LAST_SCRIPT_CURSOR_PX
     parser = build_parser()
     args = parser.parse_args()
     ALLOW_FOREGROUND = bool(getattr(args, "allow_foreground", False))
     FOCUS_GUARD = not bool(getattr(args, "no_focus_guard", False))
     _FG_ACTIVATED_ONCE = False
+    _LAST_SCRIPT_CURSOR_PX = None
     if getattr(args, "session", None):
         SESSION = args.session
         KEEP_SESSION = True
     try:
         return args.func(args)
     except FocusYieldedError as exc:
-        return _emit(
-            {
-                "ok": False,
-                "paused": True,
-                "reason": "user_left_foreground",
-                "frontmost": exc.frontmost,
-                "stage": exc.stage,
-                "error": str(exc),
-            },
-            code=2,
-        )
+        payload: dict[str, Any] = {
+            "ok": False,
+            "paused": True,
+            "reason": exc.reason,
+            "frontmost": exc.frontmost,
+            "stage": exc.stage,
+            "error": str(exc),
+        }
+        if exc.drift_px is not None:
+            payload["drift_px"] = exc.drift_px
+        if exc.completed:
+            payload["completed"] = exc.completed
+        if exc.remaining:
+            payload["remaining"] = exc.remaining
+        return _emit(payload, code=2)
     except Exception as exc:
         return _emit({"ok": False, "error": str(exc)}, code=1)
     finally:

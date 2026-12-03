@@ -60,9 +60,9 @@ jianying-auto/
     ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> 草稿 + 字幕规则 + 领导排序红线校验 + 自动 sync-info & validate）
     ├── plan_tools.py            # 单镜局部热替换与未使用备选素材推荐 CLI（list-shots / replace-shot / suggest-alternatives）
     ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4 / check-leaders）
-    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（16 个子命令，含 preview-frames & Windows WinRT OCR）
+    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（17 个子命令，含 check-vip / preview-frames / 鼠标位移哨兵 & WinRT OCR）
     ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
-    └── check_env.py             # macOS & Windows 依赖与草稿目录自检脚本
+    └── check_env.py             # macOS & Windows 依赖自检、UI 控件冒烟检测（--ui-smoke）与草稿缓存盘点清理（--disk-audit）
 ```
 
 ---
@@ -171,6 +171,7 @@ python scripts/draft_tools.py inspect
 | 子命令 | 说明 | 示例 |
 |---|---|---|
 | `status` | 查剪映进程、当前阶段与首页可见草稿 | `python scripts/jianying_ui.py status` |
+| `check-vip` | 零抢屏程序化检测当前账号 VIP 权益状态（配合 `toggle-panel` 自动拦截非 VIP 误勾 `💎` 项） | `python scripts/jianying_ui.py check-vip` |
 | `restart` | 优雅退出并重启剪映刷新新草稿列表 | `python scripts/jianying_ui.py restart` |
 | `open <草稿名>` | 从首页打开指定草稿进入编辑界面 | `python scripts/jianying_ui.py open "我的草稿"` |
 | `stop` | 优雅退出剪映并清理会话 | `python scripts/jianying_ui.py stop` |

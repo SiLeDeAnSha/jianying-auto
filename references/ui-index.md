@@ -24,7 +24,7 @@
   - 变速：`conventional_shifting`（常规变速）、`curve_shifting`（曲线变速）、`velocity_speed`（变速卡点）
   - 调节：`base`（基础）、`hsl`（HSL）、`curve`（曲线）、`color_wheel`（色轮）、`adjust_mask`（蒙版）
 - **SpinBox 精准输入铁律**：每行带滑块的参数右侧都紧跟 `automationupButton` / `automationdownButton`，数字输入框在 `upButton` 左侧约 `22pt`；**一律必须通过 `set-param` 双击输入框 + 全选键入精确数值 + 回车**，严禁点击 `▲/▼` 步进箭头凑数或拖拽滑块。运行 `inspect-ui --region right` 可直接列出当前面板全部 `spinboxes` 槽位号与同行标签（如 `videoSpeedSpinBox`、`automationrotateSpinBox`、音频 `slot 0=音量 / 1=淡入时长 / 2=淡出时长` 等）。
-- **复选框幂等与 VIP 预检**：`stabilize` 与 `toggle-panel` 默认 `--state on`，点击前自动采样复选框左端青色像素判断当前勾选状态，已开启则直接跳过（杜绝反关）。凡带 `💎` 的项属 VIP 付费权益，启用前须核验当前账号是否有效 VIP（看顶栏是否提示“现在开通”或导出弹窗底部是否出现“会员权益：N 项”）。
+- **复选框质心精准点击与 VIP 程序化预检**：`stabilize` 与 `toggle-panel` 默认 `--state on`；开启前通过 PNG 青色像素采样判断状态（关闭时点击青色方框**精确像素质心**，开启时点击 `+28pt` 复选框中心，并在点击后二次回读 `verified_checked`）。`jianying_ui.py check-vip` 可零抢屏程序化识别账号 VIP 状态；对带 `💎` 的 VIP 项，`toggle-panel --state on` 默认自动预检并在非 VIP 账号上阻断返回退出码 `3`（显式传 `--allow-vip` 可覆盖）。
 - **实测已验证的原生开关组（`toggle-panel --panel <p> --group <g>`）与配套下拉（`--selector`）**：
 
 | 功能 | `--panel` | `--group` 标签 | 配套 `--selector`（如有） | 免费 / VIP |
@@ -69,6 +69,7 @@
   - `Cmd/Ctrl+B`：分割当前片段 · `Cmd/Ctrl+Z`：撤销 · `Cmd/Ctrl+E`：呼出导出弹窗 · `Space`：播放/暂停
   - 全局调色/滤镜优先添加一条「调节片段」覆盖顶部，而不是逐段重复配置。
 - **前台让权哨兵（Focus-Guard，macOS / Windows 默认开启，禁止使用虚拟屏 `hide` 替代方案）**：
-  - 每次前台命令最多仅在起始激活一次剪映；后续每步操作前校验剪映是否仍在最前（macOS 用 `lsappinfo` ~16ms；Windows 本地用 Win32 `GetForegroundWindow` ~1ms，SSH Session 0 自动回退 `cua-driver list_windows` 最大 `z_index`）。
-  - 一旦用户切离剪映（例如切回聊天窗口打字），脚本立刻中止并输出 `{"ok": false, "paused": true, "reason": "user_left_foreground", "frontmost": "..."}`（退出码 `2`），**绝不抢回前台**。
-  - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报已完成和待完成的步骤并等待确认后再继续，禁止自动重试抢焦点。
+  - 每次前台命令最多仅在起始激活一次剪映；后续每步操作前同时校验：① 前台归属（macOS `lsappinfo` ~16ms；Windows 本地 Win32 ~1ms，SSH Session 0 回退 `z_index`）；② 人工鼠标位移（若实时鼠标相对脚本上次落点偏移 `> 40px`，立即触发 `user_moved_mouse` 让权）。
+  - 一旦用户切离剪映或手动移动鼠标，脚本立刻中止并输出 `{"ok": false, "paused": true, "reason": "user_left_foreground"|"user_moved_mouse", "completed": [...], "remaining": [...]}`（退出码 `2`），**绝不抢回前台或抢鼠标**。
+  - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报 `completed` 与 `remaining` 清单并等待确认后再继续，禁止自动重试抢焦点。
+- **长片批量多选加速**：当目标占总片段 `> 55%`（且 ≥6 段）时自动走 `Cmd/Ctrl+A` 全选后仅反选排除项；连续区间 ≥4 段自动走首段点击 + `Shift+点击` 尾段连选，大幅减少点击次数。
