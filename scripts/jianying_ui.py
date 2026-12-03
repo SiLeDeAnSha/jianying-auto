@@ -12,9 +12,13 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import csv
+import ctypes
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,11 +26,41 @@ import tempfile
 import time
 from typing import Any
 
-CUA_BIN = os.environ.get("CUA_BIN") or shutil.which("cua-driver") or str(Path.home() / ".local/bin/cua-driver")
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+PRIMARY_MOD = "ctrl" if IS_WIN else "cmd"
+
+
+def _resolve_cua_bin() -> str:
+    if os.environ.get("CUA_BIN"):
+        return os.environ["CUA_BIN"]
+    found = shutil.which("cua-driver") or (shutil.which("cua-driver.exe") if IS_WIN else None)
+    if found:
+        return found
+    return str(Path.home() / (".local/bin/cua-driver.exe" if IS_WIN else ".local/bin/cua-driver"))
+
+
+def _resolve_jianying_app() -> str:
+    if os.environ.get("JIANYING_APP"):
+        return os.environ["JIANYING_APP"]
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+        for cand in (
+            Path(local_app) / "JianyingPro/Apps/JianyingPro.exe",
+            Path(local_app) / "JianyingPro/JianyingPro.exe",
+            Path("C:/Program Files/JianyingPro/JianyingPro.exe"),
+        ):
+            if cand.exists():
+                return str(cand)
+        return str(Path(local_app) / "JianyingPro/Apps/JianyingPro.exe")
+    return "/Applications/VideoFusion-macOS.app"
+
+
+CUA_BIN = _resolve_cua_bin()
 CUA_APP = "/Applications/CuaDriver.app"
-JIANYING_APP = "/Applications/VideoFusion-macOS.app"
-JIANYING_MAIN_BIN = "/Applications/VideoFusion-macOS.app/Contents/MacOS/VideoFusion-macOS"
-FFPROBE_BIN = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+JIANYING_APP = _resolve_jianying_app()
+JIANYING_MAIN_BIN = JIANYING_APP if IS_WIN else "/Applications/VideoFusion-macOS.app/Contents/MacOS/VideoFusion-macOS"
+FFPROBE_BIN = shutil.which("ffprobe") or ("" if IS_WIN else "/opt/homebrew/bin/ffprobe")
 SESSION = f"jianying-ui-{os.getpid()}"
 KEEP_SESSION = False
 ALLOW_FOREGROUND = False
@@ -38,13 +72,20 @@ def _hide_agent_cursor_once() -> None:
     if SESSION in _CURSOR_HIDDEN_SESSIONS:
         return
     _CURSOR_HIDDEN_SESSIONS.add(SESSION)
-    subprocess.run(
-        [CUA_BIN, "call", "set_agent_cursor_enabled", json.dumps({"session": SESSION, "enabled": False})],
-        capture_output=True,
-    )
+    if Path(CUA_BIN).exists() or shutil.which(CUA_BIN):
+        subprocess.run(
+            [CUA_BIN, "call", "set_agent_cursor_enabled", json.dumps({"session": SESSION, "enabled": False})],
+            capture_output=True,
+        )
 
 
 def _frontmost_app() -> str:
+    if IS_WIN:
+        try:
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            return str(int(hwnd)) if hwnd else ""
+        except Exception:
+            return ""
     proc = subprocess.run(
         ["osascript", "-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
         capture_output=True,
@@ -54,7 +95,16 @@ def _frontmost_app() -> str:
 
 
 def _restore_frontmost_app(app_name: str) -> None:
-    if app_name and app_name != "VideoFusion-macOS":
+    if not app_name:
+        return
+    if IS_WIN:
+        if app_name.isdigit():
+            try:
+                ctypes.windll.user32.SetForegroundWindow(int(app_name))
+            except Exception:
+                pass
+        return
+    if app_name != "VideoFusion-macOS":
         subprocess.run(["osascript", "-e", f'tell application "{app_name}" to activate'], capture_output=True)
 
 
@@ -108,9 +158,15 @@ def _emit(payload: dict[str, Any], code: int = 0) -> int:
 
 
 def ensure_cua_daemon(timeout: float = 12.0) -> None:
+    if not (Path(CUA_BIN).exists() or shutil.which(CUA_BIN)):
+        raise UIError(f"cua-driver binary not found at {CUA_BIN!r}. Install cua-driver or set CUA_BIN.")
     if subprocess.run([CUA_BIN, "status"], capture_output=True).returncode == 0:
         return
-    subprocess.run(["open", "-g", CUA_APP], check=True)
+    if IS_WIN:
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([CUA_BIN, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+    else:
+        subprocess.run(["open", "-g", CUA_APP], check=True)
     deadline = time.time() + timeout
     while time.time() < deadline:
         if subprocess.run([CUA_BIN, "status"], capture_output=True).returncode == 0:
@@ -146,6 +202,22 @@ def cua_call(tool: str, args: dict[str, Any], *, allow_fail: bool = False) -> di
 
 
 def get_main_pid() -> int | None:
+    if IS_WIN:
+        # Prefer the JianyingPro.exe instance with an active MainWindowHandle or largest working set
+        ps_cmd = (
+            "Get-Process -Name JianyingPro -ErrorAction SilentlyContinue | "
+            "Sort-Object @{e={$_.MainWindowHandle -ne 0};Descending=$true}, WS -Descending | "
+            "Select-Object -First 1 -ExpandProperty Id"
+        )
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
+        out = proc.stdout.strip()
+        if out.isdigit():
+            return int(out)
+        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq JianyingPro.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True)
+        for row in csv.reader(io.StringIO(tl.stdout)):
+            if len(row) >= 2 and row[1].strip().isdigit():
+                return int(row[1].strip())
+        return None
     proc = subprocess.run(["pgrep", "-f", JIANYING_MAIN_BIN], capture_output=True, text=True)
     pids = [int(x) for x in proc.stdout.split() if x.strip().isdigit()]
     return pids[0] if pids else None
@@ -303,10 +375,11 @@ def click_frame_center(
 def activate_app(pid: int, settle: float = 0.7) -> None:
     if not ALLOW_FOREGROUND:
         raise UIError("Refused to activate JianyingPro without --allow-foreground (strict no-focus-steal mode).")
-    subprocess.run(
-        ["osascript", "-e", f'tell application "{JIANYING_APP}" to activate'],
-        capture_output=True,
-    )
+    if IS_MAC:
+        subprocess.run(
+            ["osascript", "-e", f'tell application "{JIANYING_APP}" to activate'],
+            capture_output=True,
+        )
     cua_call("bring_to_front", {"pid": pid}, allow_fail=True)
     time.sleep(settle)
 
@@ -315,6 +388,17 @@ def stop_jianying(timeout: float = 10.0) -> bool:
     pid = get_main_pid()
     if not pid:
         return False
+    if IS_WIN:
+        subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not get_main_pid():
+                time.sleep(0.9)
+                return True
+            time.sleep(0.3)
+        subprocess.run(["taskkill", "/F", "/IM", "JianyingPro.exe"], capture_output=True)
+        time.sleep(1.0)
+        return True
     subprocess.run(["kill", "-TERM", str(pid)], capture_output=True)
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -329,16 +413,22 @@ def stop_jianying(timeout: float = 10.0) -> bool:
 
 def launch_and_wait_home(wait_sec: float = 25.0) -> dict[str, Any]:
     if not get_main_pid():
-        last_err = None
-        for _ in range(3):
-            proc = subprocess.run(["open", "-g", JIANYING_APP], capture_output=True, text=True)
-            if proc.returncode == 0:
-                last_err = None
-                break
-            last_err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-            time.sleep(1.0)
-        if last_err is not None and not get_main_pid():
-            raise UIError(f"Failed to launch JianyingPro via open -g: {last_err}")
+        if IS_WIN:
+            if not Path(JIANYING_APP).exists():
+                raise UIError(f"JianyingPro.exe not found at {JIANYING_APP!r}. Install JianyingPro or set JIANYING_APP.")
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen([JIANYING_APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+        else:
+            last_err = None
+            for _ in range(3):
+                proc = subprocess.run(["open", "-g", JIANYING_APP], capture_output=True, text=True)
+                if proc.returncode == 0:
+                    last_err = None
+                    break
+                last_err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+                time.sleep(1.0)
+            if last_err is not None and not get_main_pid():
+                raise UIError(f"Failed to launch JianyingPro via open -g: {last_err}")
     deadline = time.time() + wait_sec
     pid = None
     while time.time() < deadline:
@@ -353,7 +443,7 @@ def launch_and_wait_home(wait_sec: float = 25.0) -> dict[str, Any]:
 
 def probe_mp4(path: Path) -> dict[str, Any]:
     info: dict[str, Any] = {"path": str(path), "size_bytes": path.stat().st_size}
-    if not Path(FFPROBE_BIN).exists():
+    if not FFPROBE_BIN or not Path(FFPROBE_BIN).exists():
         return info
     proc = subprocess.run(
         [
@@ -447,28 +537,32 @@ def _open_draft_internal(draft_name: str, wait_sec: float = 25.0) -> dict[str, A
 
     home_wid = state["home_window"]["window_id"]
     used_virtual_display = False
-    disp = cua_call(
-        "agent_display",
-        {"action": "create", "width": 1920, "height": 1080, "name": "JianyingHome"},
-        allow_fail=True,
-    )
-    if disp.get("display_id") is not None:
-        used_virtual_display = True
-        cua_call(
-            "set_window_frame",
-            {
-                "pid": pid,
-                "window_id": home_wid,
-                "x": disp["x"],
-                "y": disp["y"] + 30,
-                "width": 1440,
-                "height": 900,
-            },
+    if IS_MAC:
+        disp = cua_call(
+            "agent_display",
+            {"action": "create", "width": 1920, "height": 1080, "name": "JianyingHome"},
             allow_fail=True,
         )
-        time.sleep(0.5)
+        if disp.get("display_id") is not None:
+            used_virtual_display = True
+            cua_call(
+                "set_window_frame",
+                {
+                    "pid": pid,
+                    "window_id": home_wid,
+                    "x": disp["x"],
+                    "y": disp["y"] + 30,
+                    "width": 1440,
+                    "height": 900,
+                },
+                allow_fail=True,
+            )
+            time.sleep(0.5)
+        else:
+            activate_app(pid, settle=0.8)
     else:
-        activate_app(pid, settle=0.8)
+        if ALLOW_FOREGROUND:
+            activate_app(pid, settle=0.6)
 
     wins = list_jianying_windows(pid)
     home_win = next((w for w in wins if w["window_id"] == home_wid), None)
@@ -554,8 +648,12 @@ def _open_export_dialog(pid: int, ed_win: dict[str, Any]) -> tuple[dict[str, Any
 def _extract_export_path(exp_state: dict[str, Any]) -> Path | None:
     for ob in exp_state.get("observations") or []:
         val = ob.get("value") or ob.get("label") or ""
-        if isinstance(val, str) and val.startswith("/") and val.lower().endswith((".mp4", ".mov")):
-            return Path(val)
+        if not isinstance(val, str):
+            continue
+        s = val.strip()
+        is_abs = s.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", s))
+        if is_abs and s.lower().endswith((".mp4", ".mov")):
+            return Path(s)
     return None
 
 
@@ -1032,11 +1130,29 @@ PANEL_ALIASES = {
 
 
 def _pbpaste() -> str:
+    if IS_WIN:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return proc.stdout if proc.returncode == 0 else ""
     proc = subprocess.run(["pbpaste"], capture_output=True, text=True)
     return proc.stdout if proc.returncode == 0 else ""
 
 
 def _pbcopy(text: str) -> None:
+    if IS_WIN:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"],
+            input=text,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+        return
     subprocess.run(["pbcopy"], input=text, text=True, capture_output=True)
 
 
@@ -1104,8 +1220,10 @@ def _is_numeric_like(text: str) -> bool:
 
 
 def cmd_hide(args: argparse.Namespace) -> int:
-    """Create/reuse a virtual display (agent_display) and drag JianyingPro Editor completely onto it."""
+    """Create/reuse a virtual display (agent_display) and drag JianyingPro Editor completely onto it (macOS only)."""
     global SESSION, KEEP_SESSION
+    if not IS_MAC:
+        raise UIError("`hide` (virtual display drag) is macOS-only.")
     if not ALLOW_FOREGROUND:
         raise UIError("`hide` requires dragging the editor titlebar across displays; pass --allow-foreground explicitly.")
     SESSION = args.session or PERSISTENT_SESSION_NAME
@@ -1327,7 +1445,7 @@ def cmd_set_param(args: argparse.Namespace) -> int:
                 cx_try = int(round((u_frame["x"] - offset_x - bounds["x"]) * sx))
                 cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx_try, "y": cy, "delivery_mode": "foreground"})
                 time.sleep(0.22)
-                cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": ["cmd", "c"], "delivery_mode": "foreground"}, allow_fail=True)
+                cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "c"], "delivery_mode": "foreground"}, allow_fail=True)
                 time.sleep(0.12)
                 got = _pbpaste().strip()
                 if got != sentinel and _is_numeric_like(got):
@@ -1346,7 +1464,7 @@ def cmd_set_param(args: argparse.Namespace) -> int:
             _pbcopy(sentinel)
             cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "foreground"})
             time.sleep(0.2)
-            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": ["cmd", "c"], "delivery_mode": "foreground"}, allow_fail=True)
+            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "c"], "delivery_mode": "foreground"}, allow_fail=True)
             time.sleep(0.12)
             rb = _pbpaste().strip()
             after_val = rb if rb != sentinel else None
@@ -1363,7 +1481,7 @@ def cmd_set_param(args: argparse.Namespace) -> int:
         try:
             cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "background"})
             time.sleep(0.18)
-            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": ["cmd", "a"], "delivery_mode": "background"}, allow_fail=True)
+            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "background"}, allow_fail=True)
             time.sleep(0.06)
             for _ in range(6):
                 cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": "background"}, allow_fail=True)
@@ -1538,8 +1656,8 @@ def _search_left_panel(pid: int, ed_win: dict[str, Any], keyword: str) -> None:
     click_frame_center(pid, ed_win, tf["frame"], delivery_mode="foreground")
     time.sleep(0.25)
     cua_call("clipboard_write", {"text": keyword})
-    cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": ["cmd", "a"], "delivery_mode": "foreground"}, allow_fail=True)
-    cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": ["cmd", "v"], "delivery_mode": "foreground"}, allow_fail=True)
+    cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"}, allow_fail=True)
+    cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "v"], "delivery_mode": "foreground"}, allow_fail=True)
     cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"}, allow_fail=True)
     time.sleep(1.8)
 
@@ -1799,7 +1917,66 @@ def cmd_auto_captions(args: argparse.Namespace) -> int:
     )
 
 
+def _export_via_pyjianying_win(args: argparse.Namespace) -> int:
+    """Windows-only fallback export via pyJianYingDraft.JianyingController (uiautomation)."""
+    if not IS_WIN:
+        raise UIError("--backend pyjianying is only available on Windows.")
+    if not args.draft:
+        raise UIError("--backend pyjianying requires --draft <name>.")
+    try:
+        from pyJianYingDraft import JianyingController, ExportResolution, ExportFramerate
+    except ImportError as exc:
+        raise UIError(f"pyJianYingDraft.JianyingController unavailable ({exc}); run inside .venv with uiautomation installed.") from exc
+
+    res_map = {
+        "480p": ExportResolution.RES_480P,
+        "720p": ExportResolution.RES_720P,
+        "1080p": ExportResolution.RES_1080P,
+        "2k": ExportResolution.RES_2K,
+        "4k": ExportResolution.RES_4K,
+    }
+    fps_map = {
+        "24": ExportFramerate.FR_24,
+        "25": ExportFramerate.FR_25,
+        "30": ExportFramerate.FR_30,
+        "50": ExportFramerate.FR_50,
+        "60": ExportFramerate.FR_60,
+    }
+    out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.cwd()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"{args.draft}.mp4"
+    t0 = time.time()
+    ctrl = JianyingController()
+    ctrl.export_draft(
+        args.draft,
+        str(out_file),
+        resolution=res_map.get((args.res or "").lower()),
+        framerate=fps_map.get(str(args.fps or "")),
+        timeout=args.timeout,
+    )
+    elapsed = round(time.time() - t0, 2)
+    if args.quit_after:
+        stop_jianying()
+    media_info = probe_mp4(out_file) if out_file.exists() else None
+    return _emit(
+        {
+            "ok": True,
+            "backend": "pyjianying",
+            "elapsed_sec": elapsed,
+            "applied_res": args.res,
+            "applied_fps": args.fps,
+            "output": media_info,
+            "quit_after": bool(args.quit_after),
+        }
+    )
+
+
 def cmd_export(args: argparse.Namespace) -> int:
+    backend = getattr(args, "backend", "auto")
+    cua_available = bool(Path(CUA_BIN).exists() or shutil.which(CUA_BIN))
+    if backend == "pyjianying" or (backend == "auto" and IS_WIN and not cua_available):
+        return _export_via_pyjianying_win(args)
+
     ensure_cua_daemon()
     if args.draft:
         opened = _open_draft_internal(args.draft, wait_sec=args.wait)
@@ -1978,6 +2155,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ex = sub.add_parser("export", help="Open Export dialog or run full export and verify MP4.")
     p_ex.add_argument("--draft", help="Optional draft name to open automatically before exporting.")
+    p_ex.add_argument("--backend", choices=["auto", "cua", "pyjianying"], default="auto", help="Export driver backend (pyjianying is Windows-only via uiautomation).")
     p_ex.add_argument("--res", choices=sorted(RES_LABELS.keys()), help="Target resolution (480p/720p/1080p/2k/4k/original).")
     p_ex.add_argument("--fps", choices=sorted(FPS_LABELS, key=float), help="Target frame rate (24/25/29.97/30/50/59.94/60/120).")
     p_ex.add_argument("--output-dir", help="Move exported MP4 into this directory after completion.")
@@ -2079,8 +2257,9 @@ def main() -> int:
         return _emit({"ok": False, "error": str(exc)}, code=1)
     finally:
         # Cleanly end ephemeral CLI session; keep persistent virtual-display sessions alive until `stop`
-        if not KEEP_SESSION and subprocess.run([CUA_BIN, "status"], capture_output=True).returncode == 0:
-            cua_call("end_session", {}, allow_fail=True)
+        if not KEEP_SESSION and (Path(CUA_BIN).exists() or shutil.which(CUA_BIN)):
+            if subprocess.run([CUA_BIN, "status"], capture_output=True).returncode == 0:
+                cua_call("end_session", {}, allow_fail=True)
 
 
 if __name__ == "__main__":

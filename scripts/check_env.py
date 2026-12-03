@@ -1,25 +1,67 @@
 #!/usr/bin/env python3
-"""Minimal verification script for pyJianYingDraft + JianyingPro draft directory."""
+"""Cross-platform (macOS + Windows) environment verification for jianying-auto."""
+from __future__ import annotations
+
+import os
 from pathlib import Path
+import platform
 import shutil
 import sys
 
 import pyJianYingDraft as draft
 from pymediainfo import MediaInfo
 
-DRAFT_DIR = Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
+IS_WIN = sys.platform == "win32"
+
+
+def _default_draft_dir() -> Path:
+    if os.environ.get("JIANYING_DRAFT_ROOT"):
+        return Path(os.environ["JIANYING_DRAFT_ROOT"]).expanduser()
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+        return base / "JianyingPro/User Data/Projects/com.lveditor.draft"
+    return Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
+
+
+def _find_jianying_app() -> str | None:
+    if os.environ.get("JIANYING_APP") and Path(os.environ["JIANYING_APP"]).exists():
+        return os.environ["JIANYING_APP"]
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+        cands = [
+            Path(local_app) / "JianyingPro/Apps/JianyingPro.exe",
+            Path(local_app) / "JianyingPro/JianyingPro.exe",
+            Path("C:/Program Files/JianyingPro/JianyingPro.exe"),
+        ]
+        for c in cands:
+            if c.exists():
+                return str(c)
+        return None
+    mac_app = Path("/Applications/VideoFusion-macOS.app")
+    return str(mac_app) if mac_app.exists() else None
 
 
 def main() -> int:
+    draft_dir = _default_draft_dir()
+    print(f"Platform: {platform.system()} {platform.release()} ({platform.machine()})")
     print(f"Python: {sys.executable} ({sys.version.split()[0]})")
-    print(f"pyJianYingDraft: {draft.__file__}")
-    print(f"ISWIN: {draft.ISWIN}")
+    print(f"pyJianYingDraft: {draft.__file__} (ISWIN={draft.ISWIN})")
     print(f"pymediainfo can_parse: {MediaInfo.can_parse()}")
     print(f"ffmpeg: {shutil.which('ffmpeg')}")
-    print(f"Draft dir exists: {DRAFT_DIR.is_dir()} -> {DRAFT_DIR}")
+    print(f"ffprobe: {shutil.which('ffprobe')}")
+    print(f"cua-driver: {shutil.which('cua-driver') or shutil.which('cua-driver.exe')}")
+    if IS_WIN:
+        try:
+            import uiautomation  # type: ignore  # noqa: F401
+            print("uiautomation: installed (pyJianYingDraft JianyingController ready)")
+        except ImportError:
+            print("uiautomation: not installed (optional; install via pip install uiautomation)")
+    print(f"JianYing app: {_find_jianying_app() or 'NOT FOUND'}")
+    print(f"Draft dir exists: {draft_dir.is_dir()} -> {draft_dir}")
 
-    if DRAFT_DIR.is_dir():
-        folder = draft.DraftFolder(str(DRAFT_DIR))
+    if draft_dir.is_dir():
+        folder = draft.DraftFolder(str(draft_dir))
         drafts = folder.list_drafts()
         print(f"Detected drafts ({len(drafts)}): {drafts}")
 

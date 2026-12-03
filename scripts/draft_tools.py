@@ -12,12 +12,27 @@ from __future__ import annotations
 import argparse
 import enum
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
 from typing import Any
 
-DEFAULT_DRAFT_ROOT = Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
+IS_WIN = sys.platform == "win32"
+
+
+def _default_draft_root() -> Path:
+    env_root = os.environ.get("JIANYING_DRAFT_ROOT")
+    if env_root:
+        return Path(env_root).expanduser()
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+        return base / "JianyingPro/User Data/Projects/com.lveditor.draft"
+    return Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
+
+
+DEFAULT_DRAFT_ROOT = _default_draft_root()
 
 
 def _is_plaintext_json(path: Path) -> tuple[bool, Any | None, str]:
@@ -116,7 +131,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
     ok_content, content_data, state_content = _is_plaintext_json(content_path)
 
     if not info_path.exists():
-        errors.append("draft_info.json is missing (run sync-info for macOS JianyingPro).")
+        if IS_WIN and ok_content:
+            warnings.append("draft_info.json is absent (normal on Windows JianyingPro 5.x/6.x which reads draft_content.json directly; run sync-info if your version uses draft_info.json).")
+        else:
+            errors.append("draft_info.json is missing (run sync-info for macOS JianyingPro).")
     elif not ok_info:
         warnings.append(f"draft_info.json is {state_info} (encrypted by JianyingPro); falling back to draft_content.json.")
 
