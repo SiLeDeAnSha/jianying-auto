@@ -67,6 +67,7 @@
   - `⌥⌘C / ⌥⌘V`（Win：`Ctrl+Alt+C / V`）：复制片段属性 / 粘贴属性（批量同步调色、缩放、位置等）
   - `Cmd/Ctrl+B`：分割当前片段 · `Cmd/Ctrl+Z`：撤销 · `Cmd/Ctrl+E`：呼出导出弹窗 · `Space`：播放/暂停
   - 全局调色/滤镜优先添加一条「调节片段」覆盖顶部，而不是逐段重复配置。
-- **前台让权哨兵（Focus-Guard，macOS / Windows 默认开启）**：
+- **前台让权哨兵（Focus-Guard，macOS / Windows 默认开启，禁止使用虚拟屏 `hide` 替代方案）**：
   - 每次前台命令最多仅在起始激活一次剪映；后续每步操作前校验剪映是否仍在最前（macOS 用 `lsappinfo` ~16ms；Windows 本地用 Win32 `GetForegroundWindow` ~1ms，SSH Session 0 自动回退 `cua-driver list_windows` 最大 `z_index`）。
   - 一旦用户切离剪映（例如切回聊天窗口打字），脚本立刻中止并输出 `{"ok": false, "paused": true, "reason": "user_left_foreground", "frontmost": "..."}`（退出码 `2`），**绝不抢回前台**。
+  - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报已完成和待完成的步骤并等待确认后再继续，禁止自动重试抢焦点。
