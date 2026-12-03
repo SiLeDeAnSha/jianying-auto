@@ -136,9 +136,10 @@ python scripts/draft_tools.py inspect
 
 ## 关键避坑与客观边界
 
-1. **草稿 JSON 差异**：macOS 剪映读写 `draft_info.json`（保存后加密）；Windows 5.x/6.x 直接读 `draft_content.json`，新版亦可能使用 `draft_info.json`。`draft_tools.py sync-info` 与 `validate` 已自动兼容两平台并保护加密文件不被覆盖。
-2. **`pyJianYingDraft 0.3.1` 关键用法**：建轨使用 `script.append_track(draft.TrackSpec(TrackType.video))`；`add_transition()` 必须在 `add_segment()` **之前**调用；时间一律使用整数微秒 `int(round(sec * 1_000_000))`。
-3. **窗口前台边界与“零干扰”推荐**：剪映编辑主窗口为自绘 Qt 窗口，单机操作 UI 时那 15~30 秒无法被完全遮挡。推荐两套落地姿势：
+1. **字体版权铁律（防侵权）**：仅允许使用**明确免费可商用字体**（如思源黑体/宋体、阿里巴巴普惠体、站酷免费商用系列、HarmonyOS Sans、MiSans、台北黑体等）或**剪映内置且在当前会员授权范围内的字体**；严禁私自调用未授权的第三方商业字库。
+2. **草稿 JSON 差异**：macOS 剪映读写 `draft_info.json`（保存后加密）；Windows 5.x/6.x 直接读 `draft_content.json`，新版亦可能使用 `draft_info.json`。`draft_tools.py sync-info` 与 `validate` 已自动兼容两平台并保护加密文件不被覆盖。
+3. **`pyJianYingDraft 0.3.1` 关键用法**：建轨使用 `script.append_track(draft.TrackSpec(TrackType.video))`；`add_transition()` 必须在 `add_segment()` **之前**调用；时间一律使用整数微秒 `int(round(sec * 1_000_000))`。
+4. **窗口前台边界与“零干扰”推荐**：剪映编辑主窗口为自绘 Qt 窗口，单机操作 UI 时那 15~30 秒无法被完全遮挡。推荐两套落地姿势：
    - **单机**：平时 85%~90% 离线写草稿（不开剪映、0 干扰），最后集中 15~30 秒带 `--allow-foreground` 跑完原生增强与导出并自动关闭；
    - **双机（Mac 主力 + Win11 独显工作站）**：通过 SSH + NAS 把剪映 UI/导出任务交给独立的 Windows 11 工作站执行，主力 Mac 全程 100% 0 干扰且享 NVENC 硬件加速。
 
