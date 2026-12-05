@@ -60,7 +60,7 @@ jianying-auto/
     ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> 草稿 + 字幕规则 + 领导排序红线校验 + 自动 sync-info & validate）
     ├── plan_tools.py            # 单镜局部热替换与未使用备选素材推荐 CLI（list-shots / replace-shot / suggest-alternatives）
     ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4 / check-leaders）
-    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（17 个子命令，含 check-vip / preview-frames / 鼠标位移哨兵 & WinRT OCR）
+    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（16 个子命令，含 preview-frames / 鼠标位移哨兵 & WinRT OCR）
     ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
     └── check_env.py             # macOS & Windows 依赖自检、UI 控件冒烟检测（--ui-smoke）与草稿缓存盘点清理（--disk-audit）
 ```
@@ -171,7 +171,6 @@ python scripts/draft_tools.py inspect
 | 子命令 | 说明 | 示例 |
 |---|---|---|
 | `status` | 查剪映进程、当前阶段与首页可见草稿 | `python scripts/jianying_ui.py status` |
-| `check-vip` | 零抢屏程序化检测当前账号 VIP 权益状态（配合 `toggle-panel` 自动拦截非 VIP 误勾 `💎` 项） | `python scripts/jianying_ui.py check-vip` |
 | `restart` | 优雅退出并重启剪映刷新新草稿列表 | `python scripts/jianying_ui.py restart` |
 | `open <草稿名>` | 从首页打开指定草稿进入编辑界面 | `python scripts/jianying_ui.py open "我的草稿"` |
 | `stop` | 优雅退出剪映并清理会话 | `python scripts/jianying_ui.py stop` |
@@ -191,10 +190,10 @@ python scripts/draft_tools.py inspect
 ## 关键避坑与客观边界
 
 1. **字体版权铁律（防侵权）**：仅允许使用**明确免费可商用字体**（如思源黑体/宋体、阿里巴巴普惠体、站酷免费商用系列、HarmonyOS Sans、MiSans、台北黑体等）或**剪映内置且在当前会员授权范围内的字体**；严禁私自调用未授权的第三方商业字库。
-2. **批量多选、输入框直填与 VIP 预检**：
+2. **批量多选与输入框直填（默认按 VIP 账号放行）**：
    - 多个片段施加同类操作（如批量防抖、批量调音量/淡入淡出）务必用 `--clips` / `--exclude` 一次性多选后单次触发，避免逐段循环点击；全局调色优先用「调节片段」或复制/粘贴属性（macOS `⌥⌘C/V` · Win `Ctrl+Alt+C/V`）。
    - 所有滑块参数一律通过 `set-param` 双击数字框直填精确值，严禁反复点击 `▲/▼` 步进或拖拽滑块。
-   - 涉及带 `💎` 标志的 VIP 权益项（如音频降噪、响度统一、超清画质、一键画质提升）前先核验账号会员状态，避免非 VIP 账号导出被拦截。
+   - 默认按剪映 VIP 会员账号直接调用全部功能，不再做会员状态检测或拦截；仅当用户明确说明无会员时再避开付费项。
 3. **草稿 JSON 差异**：macOS 剪映读写 `draft_info.json`（保存后加密）；Windows 5.x/6.x 直接读 `draft_content.json`，新版亦可能使用 `draft_info.json`。`draft_tools.py sync-info` 与 `validate` 已自动兼容两平台并保护加密文件不被覆盖。
 4. **`pyJianYingDraft 0.3.1` 关键用法**：建轨使用 `script.append_track(draft.TrackSpec(TrackType.video))`；`add_transition()` 必须在 `add_segment()` **之前**调用；时间一律使用整数微秒 `int(round(sec * 1_000_000))`。
 5. **前台交互与“离开即暂停”协作体验**：

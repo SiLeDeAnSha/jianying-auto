@@ -3,7 +3,7 @@
 
 Usage:
   python scripts/check_env.py                  # Basic dependency & draft root check
-  python scripts/check_env.py --ui-smoke       # Read-only smoke check against live JianYing Editor controls & VIP status
+  python scripts/check_env.py --ui-smoke       # Read-only smoke check against live JianYing Editor controls
   python scripts/check_env.py --disk-audit     # Audit draft folder & stabilization/proxy cache disk usage
   python scripts/check_env.py --prune-cache all --confirm  # Safely delete regenerable cache folders only
 """
@@ -182,23 +182,12 @@ def run_ui_smoke() -> dict[str, Any]:
         return {"ok": False, "error": f"inspect-ui failed: {(proc.stdout or proc.stderr or '').strip()}"}
     insp = json.loads(proc.stdout)
 
-    vip_proc = subprocess.run(
-        [sys.executable, str(ui_script), "check-vip"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=sub_env,
-    )
-    vip_info = json.loads(vip_proc.stdout) if (vip_proc.returncode == 0 and (vip_proc.stdout or "").strip()) else {"ok": False}
-
     stage = insp.get("stage")
     if not insp.get("pid") or stage != "editor":
         return {
             "ok": False,
             "running": bool(insp.get("pid")),
             "stage": stage,
-            "vip": vip_info,
             "error": f"Open any draft in JianYing Editor to run full UI smoke check (current stage={stage!r}).",
         }
 
@@ -233,8 +222,6 @@ def run_ui_smoke() -> dict[str, Any]:
         "engine": insp.get("engine", "ax_tree"),
         "passed_anchors": passed,
         "missing_anchors": missing,
-        "vip_status": vip_info.get("vip_status"),
-        "vip_evidence": vip_info.get("evidence"),
     }
 
 
@@ -279,7 +266,6 @@ def main() -> int:
                 print(f"  MISSING anchors: {sm['missing_anchors']}")
             if sm.get("error"):
                 print(f"  ERR: {sm['error']}")
-            print(f"  VIP status: {sm.get('vip_status')} {sm.get('vip_evidence') or ''}")
         if "disk_audit" in out:
             da = out["disk_audit"]
             print(f"Disk Audit: {da.get('draft_root')} ({da.get('draft_count', 0)} drafts, Total={da.get('total_gb', 0)} GB, Cache={da.get('total_cache_gb', 0)} GB)")

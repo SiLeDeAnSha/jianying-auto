@@ -1531,7 +1531,7 @@ def cmd_preview_frames(args: argparse.Namespace) -> int:
         tmp = Path(tmp_dir)
         for idx, ts in enumerate(timestamps):
             if ALLOW_FOREGROUND:
-                _assert_focus_guard(stage=f"preview_frames@{ts:.2f}s")
+                check_focus_guard(stage=f"preview_frames@{ts:.2f}s")
             seek_res = _seek_timeline(pid, ed_win, target_sec=ts, fps=args.fps)
             time.sleep(max(0.15, float(args.settle)))
 
@@ -2052,176 +2052,6 @@ def _toggle_right_panel_group_win_ocr(
     }
 
 
-VIP_FEATURE_GROUPS: dict[str, str] = {
-    "automationloudnessswitch": "响度统一 💎",
-    "automationdenoiseswitch": "音频降噪 💎",
-    "automationvocalbeautifygroup": "人声美化 💎",
-    "automationsoundseparationview": "声音分离 💎",
-    "automationintelligentqualitygroup": "一键画质提升 💎",
-    "automationqualityenhancegroup": "画质增强 💎",
-    "automationsuperresolutiongroup": "超清画质 💎",
-    "automationvideonoisereductiongroup": "画面降噪 💎",
-    "automationvideosmartcomplementframegroup": "智能补帧 💎",
-    "automationsmartrelightsettings": "重新打光 💎",
-    "automationeyecorrectsettingsgroup": "眼神矫正 💎",
-    "automationmouthshapedrivergroup": "口型驱动 💎",
-    "响度统一": "响度统一 💎",
-    "音频降噪": "音频降噪 💎",
-    "人声美化": "人声美化 💎",
-    "声音分离": "声音分离 💎",
-    "超清画质": "超清画质 💎",
-    "一键画质提升": "一键画质提升 💎",
-    "画质增强": "画质增强 💎",
-    "画面降噪": "画面降噪 💎",
-    "智能补帧": "智能补帧 💎",
-}
-
-
-def _mac_ocr_titlebar(png_path: str) -> list[str]:
-    """Zero-dependency macOS Vision OCR on the top titlebar strip (~6% height) for unlabeled Qt VIP banners."""
-    if not IS_MAC or not Path(png_path).exists():
-        return []
-    swift_bin = shutil.which("swift")
-    if not swift_bin:
-        return []
-    swift_code = r'''
-import Foundation
-import Vision
-import AppKit
-
-let path = CommandLine.arguments[1]
-guard let img = NSImage(contentsOfFile: path),
-      let cgFull = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(0) }
-let w = cgFull.width
-let h = cgFull.height
-let cropRect = CGRect(x: Int(Double(w) * 0.50), y: 0, width: Int(Double(w) * 0.49), height: max(60, Int(Double(h) * 0.08)))
-guard let cg = cgFull.cropping(to: cropRect) else { exit(0) }
-let req = VNRecognizeTextRequest()
-req.recognitionLanguages = ["zh-Hans", "en-US"]
-req.recognitionLevel = .accurate
-let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-try? handler.perform([req])
-for obs in (req.results ?? []) {
-    if let top = obs.topCandidates(1).first { print(top.string) }
-}
-'''
-    sf = os.path.join(tempfile.gettempdir(), "jy_mac_titlebar_ocr.swift")
-    try:
-        if not os.path.exists(sf):
-            Path(sf).write_text(swift_code, encoding="utf-8")
-        proc = subprocess.run([swift_bin, sf, png_path], capture_output=True, text=True, timeout=20)
-        if proc.returncode == 0:
-            return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    except Exception:
-        pass
-    return []
-
-
-def _detect_vip_status(pid: int, ed_win: dict[str, Any] | None, exp_win: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Read-only programmatic VIP status detection (zero clicks, zero focus steal) on macOS & Windows."""
-    free_cues = ("现在开通", "开通会员", "享新人福利", "低至", "首月", "立即开通", "续费会员", "点击登录账户")
-    vip_cues = ("黑钻vip", "svip", "尊享会员", "vip会员", "专业版会员")
-
-    evidence: list[str] = []
-    export_vip_items: list[str] = []
-    free_hits = 0
-    vip_hits = 0
-
-    def _scan_text(txt: str) -> None:
-        nonlocal free_hits, vip_hits
-        s = txt.strip()
-        if not s:
-            return
-        low = s.lower()
-        if "会员权益" in s:
-            export_vip_items.append(s)
-        if any(k in s for k in free_cues):
-            free_hits += 1
-            if s not in evidence:
-                evidence.append(s)
-        elif any(k in low for k in vip_cues) and not any(k in s for k in ("开通", "低至", "首月", "续费")):
-            vip_hits += 1
-            if s not in evidence:
-                evidence.append(s)
-
-    if ed_win:
-        wid = ed_win["window_id"]
-        bounds = ed_win["bounds"]
-        st = cua_call("get_window_state", {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 260, "include_screenshot": False}, allow_fail=True)
-        obs = (st.get("observations") or []) + (st.get("elements") or [])
-        if obs:
-            top_limit = bounds["y"] + 90.0
-            for item in obs:
-                fr = item.get("frame") or {}
-                if fr.get("y", 0) <= top_limit:
-                    for fld in ("label", "title", "value", "text"):
-                        v = item.get(fld)
-                        if isinstance(v, str):
-                            _scan_text(v)
-        if IS_WIN and free_hits == 0 and vip_hits == 0:
-            st_ocr, ocr_items, _ = _win_ocr_window(pid, wid)
-            sh = float(st_ocr.get("screenshot_height") or bounds.get("height") or 1080)
-            for it in ocr_items:
-                if it["y"] <= sh * 0.12:
-                    _scan_text(it["text"])
-
-        # macOS fallback: unlabeled Qt titlebar VIP banner ("现在开通，低至...") via native Vision OCR on top 6.5% strip
-        if IS_MAC and free_hits == 0 and vip_hits == 0:
-            vip_shot = os.path.join(tempfile.gettempdir(), f"jy_vip_{wid}.png")
-            cua_call(
-                "get_window_state",
-                {
-                    "pid": pid,
-                    "window_id": wid,
-                    "include_accessibility_tree": False,
-                    "include_screenshot": True,
-                    "max_image_dimension": 0,
-                    "screenshot_out_file": vip_shot,
-                },
-                allow_fail=True,
-            )
-            for txt in _mac_ocr_titlebar(vip_shot):
-                _scan_text(txt)
-
-    if exp_win:
-        est = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "max_elements": 260, "include_screenshot": False}, allow_fail=True)
-        eobs = (est.get("observations") or []) + (est.get("elements") or [])
-        for item in eobs:
-            for fld in ("label", "title", "value", "text"):
-                v = item.get(fld)
-                if isinstance(v, str):
-                    _scan_text(v)
-
-    if free_hits > 0:
-        status, conf, safe = "free", "high", False
-    elif vip_hits > 0:
-        status, conf, safe = "vip", "medium", True
-    else:
-        status, conf, safe = "unknown", "low", False
-
-    return {
-        "ok": True,
-        "pid": pid,
-        "vip_status": status,
-        "confidence": conf,
-        "safe_for_vip_features": safe,
-        "evidence": evidence[:10],
-        "export_vip_notices": export_vip_items[:5],
-    }
-
-
-def cmd_check_vip(args: argparse.Namespace) -> int:
-    ensure_cua_daemon()
-    pid = get_main_pid()
-    if not pid:
-        return _emit({"ok": False, "error": "JianyingPro is not running."}, code=1)
-    cur = classify_windows(pid)
-    target_win = cur["editor_window"] or cur["home_window"]
-    res = _detect_vip_status(pid, target_win, cur["export_window"])
-    res["stage"] = cur["stage"]
-    return _emit(res)
-
-
 def _toggle_right_panel_group(
     *,
     draft_name: str | None,
@@ -2236,26 +2066,10 @@ def _toggle_right_panel_group(
     clips_csv: str | None = None,
     exclude_csv: str | None = None,
     desired_state: str = "on",
-    allow_vip: bool = False,
 ) -> dict[str, Any]:
     pid, ed_win = _require_editor_window(draft_name, wait_sec=wait_sec)
     wid = ed_win["window_id"]
 
-    # VIP pre-flight guard: block enabling known 💎 paid features on non-VIP accounts unless --allow-vip is explicitly passed
-    g_low = group_name.strip().lower()
-    vip_label = next((v for k, v in VIP_FEATURE_GROUPS.items() if k in g_low or g_low in k), None)
-    if vip_label and desired_state == "on" and not allow_vip:
-        vip_info = _detect_vip_status(pid, ed_win)
-        if vip_info.get("vip_status") == "free":
-            return {
-                "ok": False,
-                "blocked_by_vip_guard": True,
-                "feature": vip_label,
-                "group": group_name,
-                "vip_status": vip_info["vip_status"],
-                "evidence": vip_info["evidence"],
-                "error": f"Blocked enabling VIP feature {vip_label} on a non-VIP account ({vip_info['evidence']}). Pass --allow-vip to override.",
-            }
     selected = _select_video_clips(
         pid,
         ed_win,
@@ -2861,9 +2675,11 @@ def cmd_set_param(args: argparse.Namespace) -> int:
             if not focused_ok:
                 raise UIError(f"SpinBox numeric field did not focus for {matched_label!r} (aborted safely)")
             check_focus_guard(stage="set_param_type_value")
+            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"}, allow_fail=True)
+            time.sleep(0.06)
             cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": "foreground"}, allow_fail=True)
             time.sleep(0.08)
-            cua_call("type_text", {"pid": pid, "window_id": wid, "text": str(args.value), "delivery_mode": "foreground"})
+            cua_call("type_text", {"pid": pid, "window_id": wid, "text": str(args.value).strip(), "delivery_mode": "foreground"})
             time.sleep(0.12)
             cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"})
             time.sleep(0.35)
@@ -2893,12 +2709,10 @@ def cmd_set_param(args: argparse.Namespace) -> int:
         time.sleep(0.06)
         cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": mode}, allow_fail=True)
         time.sleep(0.05)
-        for ch in str(args.value).strip():
-            if mode == "foreground":
-                check_focus_guard(stage="set_param_typing")
-            key_name = {"-": "minus", ".": "period"}.get(ch, ch)
-            cua_call("press_key", {"pid": pid, "window_id": wid, "key": key_name, "delivery_mode": mode})
-            time.sleep(0.03)
+        if mode == "foreground":
+            check_focus_guard(stage="set_param_typing")
+        cua_call("type_text", {"pid": pid, "window_id": wid, "text": str(args.value).strip(), "delivery_mode": mode})
+        time.sleep(0.08)
         cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": mode})
         time.sleep(0.35)
 
@@ -2936,10 +2750,7 @@ def cmd_toggle_panel(args: argparse.Namespace) -> int:
         clips_csv=getattr(args, "clips", None),
         exclude_csv=getattr(args, "exclude", None),
         desired_state=getattr(args, "state", "on"),
-        allow_vip=bool(getattr(args, "allow_vip", False)),
     )
-    if res.get("blocked_by_vip_guard"):
-        return _emit(res, code=3)
     return _emit(res)
 
 
@@ -3344,7 +3155,7 @@ def cmd_auto_captions(args: argparse.Namespace) -> int:
             "action": "auto_captions_triggered",
             "clear_existing": bool(args.clear_existing),
             "new_popups": new_popups,
-            "note": "Check new_popups for SVIP upgrade prompt if account lacks SVIP; otherwise captions generate asynchronously on timeline.",
+            "note": "Captions generate asynchronously on timeline; check new_popups if an unexpected modal appears.",
         }
     )
 
@@ -3654,9 +3465,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Inspect JianyingPro running state and visible drafts.")
     p_st.set_defaults(func=cmd_status)
 
-    p_vip = sub.add_parser("check-vip", help="Read-only programmatic VIP status check (zero focus steal) before enabling 💎 features.")
-    p_vip.set_defaults(func=cmd_check_vip)
-
     p_rs = sub.add_parser("restart", help="Quit and relaunch JianyingPro to refresh draft list.")
     p_rs.add_argument("--wait", type=float, default=25.0, help="Seconds to wait for Home screen.")
     p_rs.set_defaults(func=cmd_restart)
@@ -3774,7 +3582,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--index", type=int, default=0, help="0-based video clip index when --clip/--clips are omitted.")
     p_tp.add_argument("--tab", default="base", help="Right-panel sub-tab: base, keying, mask, beauty, vc, effects (default: base).")
     p_tp.add_argument("--state", choices=["on", "off", "toggle"], default="on", help="Idempotent desired checkbox state (default: on).")
-    p_tp.add_argument("--allow-vip", action="store_true", help="Override VIP guard when enabling known 💎 paid features.")
     p_tp.add_argument("--selector", help="Optional selector label for picking an option after toggling.")
     p_tp.add_argument("--option", help="Optional dropdown option label to select after toggling.")
     p_tp.add_argument("--draft", help="Optional draft name to open first.")

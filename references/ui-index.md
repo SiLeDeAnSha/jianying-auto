@@ -24,27 +24,27 @@
   - 变速：`conventional_shifting`（常规变速）、`curve_shifting`（曲线变速）、`velocity_speed`（变速卡点）
   - 调节：`base`（基础）、`hsl`（HSL）、`curve`（曲线）、`color_wheel`（色轮）、`adjust_mask`（蒙版）
 - **SpinBox 精准输入铁律**：每行带滑块的参数右侧都紧跟 `automationupButton` / `automationdownButton`，数字输入框在 `upButton` 左侧约 `22pt`；**一律必须通过 `set-param` 双击输入框 + 全选键入精确数值 + 回车**，严禁点击 `▲/▼` 步进箭头凑数或拖拽滑块。运行 `inspect-ui --region right` 可直接列出当前面板全部 `spinboxes` 槽位号与同行标签（如 `videoSpeedSpinBox`、`automationrotateSpinBox`、音频 `slot 0=音量 / 1=淡入时长 / 2=淡出时长` 等）。
-- **复选框质心精准点击与 VIP 程序化预检**：`stabilize` 与 `toggle-panel` 默认 `--state on`；开启前通过 PNG 青色像素采样判断状态（关闭时点击青色方框**精确像素质心**，开启时点击 `+28pt` 复选框中心，并在点击后二次回读 `verified_checked`）。`jianying_ui.py check-vip` 可零抢屏程序化识别账号 VIP 状态；对带 `💎` 的 VIP 项，`toggle-panel --state on` 默认自动预检并在非 VIP 账号上阻断返回退出码 `3`（显式传 `--allow-vip` 可覆盖）。
+- **复选框质心精准点击（默认按 VIP 账号直接放行）**：`stabilize` 与 `toggle-panel` 默认 `--state on`；开启前通过 PNG 青色像素采样判断状态（关闭时点击青色方框**精确像素质心**，开启时点击 `+28pt` 复选框中心，并在点击后二次回读 `verified_checked`）。系统默认账号为剪映 VIP，**禁止检测或拦截会员功能**，仅在用户明确告知无会员时避开付费项。
 - **实测已验证的原生开关组（`toggle-panel --panel <p> --group <g>`）与配套下拉（`--selector`）**：
 
-| 功能 | `--panel` | `--group` 标签 | 配套 `--selector`（如有） | 免费 / VIP |
-|---|---|---|---|---|
-| 原生 AI 防抖 | `screen` | `automationantiShakingGroup` | `automationantiShakingTypeSelector` | 免费 |
-| 智能画质 / 一键画质提升 | `screen` | `automationintelligentQualityGroup` | — | 💎 VIP |
-| 画质增强 | `screen` | `automationqualityEnhanceGroup` | `automationqualityEnhanceLevelSeletor` | 💎 VIP |
-| 超清画质 | `screen` | `automationsuperResolutionGroup` | `automationsuperResolutionModeSeletor` | 💎 VIP |
-| 画面降噪 | `screen` | `automationvideoNoiseReductionGroup` | `automationnoiseReductionLevelSeletor` / `automationnoiseReductionModelSeletor` | 💎 VIP |
-| 智能补帧 | `screen` | `automationvideoSmartComplementFrameGroup` | `automationsmartCompleteFrameFpsSeletor` / `automationsmartCompleteModelSeletor` | 💎 VIP |
-| 重新打光 | `screen` | `automationsmartRelightSettings` | — | 💎 VIP |
-| 消除频闪 | `screen` | `automationdeflickGroup` | `automationdeflickerModeSelector` | 视版本 |
-| 智能运动 / 运动模糊 | `screen` | `automationsmartMotion` | `automationmotionBlurDirectionSelector` / `automationmotionBlurTimesSelector` | 视版本 |
-| 智能扩图 / 目标锁定 / 智能构图 | `screen` | `automationoutpaintingGroup` / `automationobjectLockedGroup` / `automationsmartCropSettingsGroup` | `automationcropStableSelector` / `automationcropTrackingSpeedSelector` | 视版本 |
-| 眼神矫正 / 口型驱动 | `screen` | `automationeyeCorrectSettingsGroup` / `automationmouthShapeDriverGroup` | — | 💎 VIP |
-| 画布背景 / 变形 / 描边 / 阴影 | `screen` | `automationbackgroundSettings` / `automationcornerPinGroup` / `automationoutlineGroup` / `automationshadowGroup` | `automationbackgroundCombobox` | 免费 |
-| 音频响度统一（-23 LUFS） | `audio` | `automationloudnessSwitch` | — | 💎 VIP |
-| 音频降噪 | `audio` | `automationdenoiseSwitch` | — | 💎 VIP |
-| 人声美化 | `audio` | `automationvocalBeautifyGroup` | — | 💎 VIP |
-| 声音分离 | `audio` | `automationsoundSeparationView` | — | 💎 VIP |
+| 功能 | `--panel` | `--group` 标签 | 配套 `--selector`（如有） |
+|---|---|---|---|
+| 原生 AI 防抖 | `screen` | `automationantiShakingGroup` | `automationantiShakingTypeSelector` |
+| 智能画质 / 一键画质提升 | `screen` | `automationintelligentQualityGroup` | — |
+| 画质增强 | `screen` | `automationqualityEnhanceGroup` | `automationqualityEnhanceLevelSeletor` |
+| 超清画质 | `screen` | `automationsuperResolutionGroup` | `automationsuperResolutionModeSeletor` |
+| 画面降噪 | `screen` | `automationvideoNoiseReductionGroup` | `automationnoiseReductionLevelSeletor` / `automationnoiseReductionModelSeletor` |
+| 智能补帧 | `screen` | `automationvideoSmartComplementFrameGroup` | `automationsmartCompleteFrameFpsSeletor` / `automationsmartCompleteModelSeletor` |
+| 重新打光 | `screen` | `automationsmartRelightSettings` | — |
+| 消除频闪 | `screen` | `automationdeflickGroup` | `automationdeflickerModeSelector` |
+| 智能运动 / 运动模糊 | `screen` | `automationsmartMotion` | `automationmotionBlurDirectionSelector` / `automationmotionBlurTimesSelector` |
+| 智能扩图 / 目标锁定 / 智能构图 | `screen` | `automationoutpaintingGroup` / `automationobjectLockedGroup` / `automationsmartCropSettingsGroup` | `automationcropStableSelector` / `automationcropTrackingSpeedSelector` |
+| 眼神矫正 / 口型驱动 | `screen` | `automationeyeCorrectSettingsGroup` / `automationmouthShapeDriverGroup` | — |
+| 画布背景 / 变形 / 描边 / 阴影 | `screen` | `automationbackgroundSettings` / `automationcornerPinGroup` / `automationoutlineGroup` / `automationshadowGroup` | `automationbackgroundCombobox` |
+| 音频响度统一（-23 LUFS） | `audio` | `automationloudnessSwitch` | — |
+| 音频降噪 | `audio` | `automationdenoiseSwitch` | — |
+| 人声美化 | `audio` | `automationvocalBeautifyGroup` | — |
+| 声音分离 | `audio` | `automationsoundSeparationView` | — |
 
 ## 4. 首页、时间轴与导出弹窗
 
@@ -73,3 +73,5 @@
   - 一旦用户切离剪映或手动移动鼠标，脚本立刻中止并输出 `{"ok": false, "paused": true, "reason": "user_left_foreground"|"user_moved_mouse", "completed": [...], "remaining": [...]}`（退出码 `2`），**绝不抢回前台或抢鼠标**。
   - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报 `completed` 与 `remaining` 清单并等待确认后再继续，禁止自动重试抢焦点。
 - **长片批量多选加速**：当目标占总片段 `> 55%`（且 ≥6 段）时自动走 `Cmd/Ctrl+A` 全选后仅反选排除项；连续区间 ≥4 段自动走首段点击 + `Shift+点击` 尾段连选，大幅减少点击次数。
+- **macOS `cua-driver` 裸像素回退避坑（仅用于未收录控件）**：对剪映 Qt 窗口直接传 `window_id` 像素点击存在约 `3%` 坐标漂移，且默认 `background` 投递无法触发 Qt 复选框和 `Cmd+Click` 多选；必须改用 `scope: "desktop"` + **2× Retina 物理像素坐标**（逻辑坐标 `× 2`）+ `delivery_mode: "foreground"`（严格遵守 Focus-Guard）。
+- **换配乐防双轨残留**：通过剪映 UI 替换在线配乐后，务必核对时间轴与 `draft_content.json` 中仅保留 1 条 `MTLSAudioP` 音轨，避免底部折叠轨残留旧曲叠播。

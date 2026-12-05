@@ -27,9 +27,10 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **Script-first & Focus-Guard**: Author all cutting, tracks, subtitles, keyframes, and templates offline in Python; reserve `jianying_ui.py` for UI-only native features and export. Pass `--allow-foreground` only when authorized, and keep `Focus-Guard` enabled (no virtual-display workarounds): activate JianYing at most once at task start, and yield immediately on exit code `2` (`user_left_foreground` or `user_moved_mouse`, with `completed`/`remaining` progress) whenever the user switches away or moves the mouse.
 - **Batch-first & native shortcuts**: When an action applies to multiple clips, multi-select all targets once (`--clips` / `--exclude` — auto-optimizing with `Cmd/Ctrl+A` invert-deselect and `Shift+click` runs on long timelines) and apply the toggle or edit in a single pass; use adjustment layers (`调节片段`) or attribute copy/paste for shared grading, and prefer native shortcuts (`Shift+Z`, `Cmd/Ctrl+E`) over toolbar hunting.
 - **Direct numeric input**: For every slider parameter with an adjacent numeric box, type the exact value directly via `set-param` (double-click input field → type → Return); never step `▲/▼` buttons or drag sliders.
-- **Idempotent & VIP-safe toggles**: Use `--state on|off` (default `on`, cyan checkbox centroid + post-click verification) so enabled features are never toggled off. Run `jianying_ui.py check-vip` before enabling `💎` paid features (`toggle-panel` automatically blocks known `💎` items on free accounts with exit code `3` unless `--allow-vip` is passed).
+- **Offline-first for transforms**: Author deterministic crop/scale/position edits (`clip.ty`, `zoom`) in `plan.json` rather than UI SpinBoxes; use `set-param --verify` only when UI input is unavoidable.
+- **Idempotent toggles & default VIP**: Use `--state on|off` (default `on`, cyan checkbox centroid + post-click verification) so enabled features are never toggled off. Assume the user's JianYing account has active VIP membership by default—never probe, check, or block VIP features unless the user explicitly states they do not have VIP.
 - **Licensed fonts only**: Use explicitly free-for-commercial-use fonts (e.g. 思源系列, 阿里巴巴普惠体, 站酷免费商用系列, HarmonyOS Sans, MiSans, 得意黑, 台北黑体) or built-in JianYing fonts covered by the user's active membership (`draft_tools.py search-enum <kw> --category font`). Flag any commercial font risk for explicit approval before use.
-- **Immutable drafts**: JianYing may encrypt `draft_info.json` / `draft_content.json` on save. Author new drafts with `allow_replace=False`, and back up any unencrypted draft before editing or opening it in JianYing.
+- **Immutable drafts & persistent generated assets**: JianYing encrypts `draft_info.json` / `draft_meta_info.json` on save, making post-open path patching impossible. Author new drafts with `allow_replace=False`, store generated/preprocessed assets (`assets/`, `processed/`, `plan.json`, plaintext backups) in a persistent directory decoupled from raw Desktop footage (e.g. `~/Movies/JianyingPro/User Data/LocalAssets/<project>/`), and back up plaintext `draft_content.json` + `draft_info.json` before opening in JianYing.
 
 ## Workflow
 
@@ -45,7 +46,7 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **Editorial guardrails in `plan.json`**: configure `subtitle_rules` (or pass `--glossary`) for local-glossary typo correction & single-line anti-wrap (auto-split/shrink), and `leaders` / `--leaders` for government/conference videos so official protocol ordering and verbatim titles are hard-verified before writing files.
 - **Single-shot revision**: when asked to swap one clip, use `scripts/plan_tools.py suggest-alternatives` + `replace-shot --at <sec> --build` instead of rewriting the whole script.
 - **Custom Python fallback**: only when custom programmatic generation is required, use `DraftFolder` + `script.append_track(draft.TrackSpec(TrackType.video))`, integer microseconds `int(round(sec * 1_000_000))`, `add_transition(...)` **before** `add_segment(...)`, and run `draft_tools.py sync-info "<draft_dir>"` after `script.save()`.
-- Store preprocessed media in `<task_dir>/assets/` or `<task_dir>/processed/` with absolute paths.
+- Store preprocessed media in a persistent non-Desktop asset root (e.g. `~/Movies/JianyingPro/User Data/LocalAssets/<project>/`) with absolute paths so reorganizing raw footage folders never breaks generated clips, BGM, or overlays.
 - **Done when**: builder exits 0 with `sync-info` `OK` and `validate` `PASS`.
 
 ### 3. Static verify & optional cross-machine handoff
@@ -67,8 +68,8 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 Read the matching reference only when the task enters that branch:
 - **Declarative `plan.json` schema, subtitle rules & leader protocol redline (`build_from_plan.py`)**: [references/plan-schema.md](references/plan-schema.md).
 - **Cover title archetypes, Douyin safe-zone guidelines & team hit examples**: [references/title-examples.md](references/title-examples.md).
-- **UI automation labels, batch CLI examples, shortcuts, VIP table & Focus-Guard contract**: [references/ui-index.md](references/ui-index.md).
+- **UI automation labels, batch CLI examples, shortcuts & Focus-Guard contract**: [references/ui-index.md](references/ui-index.md).
 - **Windows 10/11 paths, Mac→Win11 render handoff, WinRT OCR fallback & Session 0 Focus-Guard**: [references/windows-notes.md](references/windows-notes.md).
-- **Video transcoding, stabilization handles & bundled FFmpeg fallback**: [references/macos-pitfalls.md](references/macos-pitfalls.md).
+- **Video transcoding, LED PWM de-flickering, stabilization handles, persistent assets & macOS CLI gaps**: [references/macos-pitfalls.md](references/macos-pitfalls.md).
 - **BGM smooth ducking, `acrossfade` & local JianYing music cache**: [references/macos-pitfalls.md](references/macos-pitfalls.md).
 - **Talking-head / interview auditioning, micro-fades & B-roll cut-covering**: [references/macos-pitfalls.md](references/macos-pitfalls.md).

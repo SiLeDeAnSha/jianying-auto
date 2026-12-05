@@ -18,3 +18,20 @@ Consult only the branch that applies to the current task. General draft rules li
 
 - **Auditioning workflow**: export `16kHz mono .wav` (`read_file` cannot decode `audio/mp4a-latm` `.m4a`) → compute a `0.05s` RMS pause map → inspect 3–6s `.wav` slices via `read_file` to lock real pause timestamps before cutting and aligning subtitles.
 - **Clean splices**: apply `30–40ms` micro fade-in/out on both sides of mid-speech audio cuts to eliminate clicks, and cover visual jump cuts with upper-track B-roll.
+
+## LED stage PWM de-flickering & multi-camera grading
+
+- **LED wall rolling-shutter scan bands**: JianYing's native `视频去频闪 (荧光灯)` targets mains-frequency global luma flicker and does not remove horizontal green/magenta PWM rolling-shutter scan bands from stage LED walls. Disclose the native gap and pre-process affected slices with motion-adaptive temporal denoising + `h264_videotoolbox`:
+  ```bash
+  ffmpeg -y -ss <trim_start> -t <trim_dur> -i "<src>" \
+    -vf "atadenoise=0a=0.09:0b=0.22:1a=0.10:1b=0.24:2a=0.10:2b=0.24:s=13,hqdn3d=0:0:3:5,deflicker=mode=pm:size=5" \
+    -c:v h264_videotoolbox -b:v 20M -pix_fmt yuv420p -an "<out.mp4>"
+  ```
+  Keep `±0.8s` head/tail handle per slice so the `s=13` temporal window and transitions never hit clip boundaries.
+- **Draft size drop after slicing is expected**: JianYing's home-screen draft size sums the file sizes of all referenced local media. Switching from multi-minute raw camera files (several GB) to `2–4s` pre-processed slices (~20 Mbps) shrinks displayed draft size dramatically without quality loss.
+- **Per-camera native resolution & tiered spotlight grading**: Run `media_tools.py probe` across all cameras before choosing canvas specs (e.g. 4K drone vs 1080p ground cameras—match the primary camera's native resolution). For stage spotlights with localized blown-out whites/faces, audit highlight ratios per clip and assign tiered `color_profiles` in `plan.json` instead of a single global exposure offset.
+
+## Persistent generated assets & local macOS CLI gaps
+
+- **Decouple generated assets from raw footage folders**: Store `plan.json`, pre-trimmed BGM WAVs, PNG scrims, de-flickered slices, and plaintext `draft_content.json`/`draft_info.json` backups under `~/Movies/JianyingPro/User Data/LocalAssets/<project>/` (outside `com.lveditor.draft/` so JianYing's draft scanner ignores it, and off Desktop so user folder reorganization never causes missing media).
+- **Python & FFmpeg binary gaps**: System `python3` lacks `Pillow`/`NumPy`—run imaging/analysis helpers via `uv run --with pillow --with numpy python` and draft scripts via `~/.gemini/antigravity/scratch/jianying-auto/.venv/bin/python`. Homebrew `ffmpeg` on this host may lack `libfreetype` (`drawtext` filter unavailable); render contact-sheet labels and cover typography with `Pillow` instead.
