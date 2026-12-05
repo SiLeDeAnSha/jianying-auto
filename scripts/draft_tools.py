@@ -874,6 +874,8 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
         [ffprobe_bin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if pr.returncode != 0:
         print(json.dumps({"ok": False, "grade": "FAIL", "error": f"ffprobe failed: {pr.stderr.strip()}"}, ensure_ascii=False, indent=2))
@@ -919,6 +921,8 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
                 [ffmpeg_bin, "-v", "info", "-i", str(video_path), "-an", "-vf", ",".join(vf_parts), "-f", "null", "-"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except OSError as exc:
             issues.append(f"FFmpeg video QC failed to launch ({ffmpeg_bin}): {exc}")
@@ -974,6 +978,8 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
                 [ffmpeg_bin, "-v", "info", "-i", str(video_path), "-vn", "-af", af, "-f", "null", "-"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except OSError as exc:
             issues.append(f"FFmpeg audio QC failed to launch ({ffmpeg_bin}): {exc}")
@@ -1050,6 +1056,9 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"},
             )
             if cs_proc.returncode == 0:
                 cs_out = str(Path(args.contact_sheet).expanduser().resolve())

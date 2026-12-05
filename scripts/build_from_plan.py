@@ -1187,6 +1187,9 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                 [sys.executable, str(draft_tools), "--root", str(stage_root), "sync-info", str(stage_draft_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"},
             )
             result["sync_info"] = {
                 "ok": sync_proc.returncode == 0,
@@ -1200,6 +1203,9 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                 [sys.executable, str(draft_tools), "--root", str(stage_root), "validate", str(stage_draft_dir), "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"},
             )
             try:
                 val_json = json.loads(val_proc.stdout)

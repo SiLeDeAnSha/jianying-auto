@@ -27,6 +27,21 @@ import draft_tools  # noqa: E402
 import jianying_ui as ui  # noqa: E402
 import subtitle_tools  # noqa: E402
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_utf8(*args, **kwargs):
+    if kwargs.get("text"):
+        kwargs.setdefault("encoding", "utf-8")
+        kwargs.setdefault("errors", "replace")
+        env = dict(kwargs.get("env") or os.environ)
+        env.setdefault("PYTHONUTF8", "1")
+        kwargs["env"] = env
+    return _ORIG_SUBPROCESS_RUN(*args, **kwargs)
+
+
+subprocess.run = _run_utf8  # type: ignore[assignment]
+
 
 def _ffmpeg_bin() -> str:
     found = shutil.which("ffmpeg")
@@ -359,13 +374,13 @@ class TestPhase1DraftAndExportSafety(unittest.TestCase):
         snap = ui._snapshot_mp4_dirs([win_dir])
         t0 = time.time()
         unrelated = win_dir / "other_project.mp4"
-        shutil.copy2(self.vid_ok, unrelated)
+        shutil.copyfile(self.vid_ok, unrelated)
         self.assertIsNone(
             ui._find_new_win_export_mp4([win_dir], snap, started_at=t0, draft_stem="my_draft"),
             "Win OCR must NOT attribute unrelated MP4 to my_draft",
         )
         matched = win_dir / "my_draft.mp4"
-        shutil.copy2(self.vid_ok, matched)
+        shutil.copyfile(self.vid_ok, matched)
         found = ui._find_new_win_export_mp4([win_dir], snap, started_at=t0, draft_stem="my_draft")
         self.assertEqual(found, matched.resolve())
 
@@ -837,14 +852,14 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
             win_dir.mkdir()
             snap = ui._snapshot_mp4_dirs([win_dir])
             t0 = time.time()
-            shutil.copy2(self.vid_a, win_dir / "demo_v2.mp4")
-            shutil.copy2(self.vid_a, win_dir / "demo_backup.mp4")
+            shutil.copyfile(self.vid_a, win_dir / "demo_v2.mp4")
+            shutil.copyfile(self.vid_a, win_dir / "demo_backup.mp4")
             self.assertIsNone(
                 ui._find_new_win_export_mp4([win_dir], snap, started_at=t0, draft_stem="demo"),
                 "Must not claim demo_v2.mp4 or demo_backup.mp4 for draft 'demo'",
             )
             exact = win_dir / "demo.mp4"
-            shutil.copy2(self.vid_a, exact)
+            shutil.copyfile(self.vid_a, exact)
             self.assertEqual(
                 ui._find_new_win_export_mp4([win_dir], snap, started_at=t0, draft_stem="demo"),
                 exact.resolve(),
@@ -890,6 +905,63 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
                 with self.assertRaises(ui.UIError) as ctx_id:
                     ui._verify_batch_resume_draft_identity("Draft_A", saved_id)
                 self.assertIn("mismatch", str(ctx_id.exception).lower())
+
+            # Real-hardware regression: _select_combobox_popup_option must raise parent_win and ignore layer-0 main window
+            exp_win_cb = {"window_id": 200, "title": "导出-demo", "layer": 0, "is_on_screen": True, "bounds": {"x": 400, "y": 100, "width": 640, "height": 700}}
+            main_win_cb = {"window_id": 100, "title": "剪映专业版", "layer": 0, "is_on_screen": False, "bounds": {"x": 0, "y": 30, "width": 1440, "height": 880}}
+            popup_win_cb = {"window_id": 300, "title": "", "layer": 8, "is_on_screen": True, "bounds": {"x": 840, "y": 360, "width": 280, "height": 300}}
+            win_calls = {"n": 0}
+
+            def fake_list_wins(_pid):
+                win_calls["n"] += 1
+                if win_calls["n"] <= 2:
+                    return [exp_win_cb, main_win_cb]
+                # After clicking, main editor becomes on-screen AND layer-8 popup appears
+                return [exp_win_cb, {**main_win_cb, "is_on_screen": True}, popup_win_cb]
+
+            raised_ids: list[int | None] = []
+
+            def fake_cua_cb(tool, payload, **_k):
+                if tool == "bring_to_front":
+                    raised_ids.append(payload.get("window_id"))
+                    return {"ok": True}
+                if tool == "get_window_state":
+                    if payload.get("window_id") == 300:
+                        return {"observations": [{"label": "1080P", "frame": {"x": 850.0, "y": 400.0, "w": 120.0, "h": 24.0}}]}
+                    return {"observations": [{"label": "MainWindowTitleBarExportBtn", "frame": {"x": 10.0, "y": 10.0, "w": 40.0, "h": 20.0}}]}
+                return {"ok": True}
+
+            with mock.patch.object(ui, "IS_WIN", False), \
+                 mock.patch.object(ui, "ensure_jianying_frontmost"), \
+                 mock.patch.object(ui, "list_jianying_windows", side_effect=fake_list_wins), \
+                 mock.patch.object(ui, "cua_call", side_effect=fake_cua_cb), \
+                 mock.patch.object(ui, "click_frame_center"), \
+                 mock.patch.object(ui.time, "sleep"):
+                chosen = ui._select_combobox_popup_option(1, exp_win_cb, {"x": 830.0, "y": 340.0, "w": 176.0, "h": 22.0}, "1080P")
+            self.assertEqual(chosen, "1080P")
+            self.assertIn(200, raised_ids, "Must explicitly bring_to_front(parent_win) above main editor window")
+
+            # Real-hardware regression: pre-rendered MP4 renamed on ExportOkBtn click (pre-render mtime < t0, ctime >= t0)
+            pr_mp4 = self.td / "prerender_renamed.mp4"
+            shutil.copyfile(self.vid_a, pr_mp4)
+            now_ts = time.time()
+            # Simulate pre-render finished 3s before click (t0 = now_ts + 0.5, cmd_started_at = now_ts - 8.0)
+            os.utime(pr_mp4, (now_ts - 3.0, now_ts - 3.0))
+            info_pr = ui._verify_exported_mp4(
+                pr_mp4,
+                started_at=now_ts + 0.5,
+                pre_render_since=now_ts - 8.0,
+            )
+            self.assertTrue(info_pr.get("probe_ok"))
+            # Truly stale file predating cmd_export MUST still be rejected
+            os.utime(pr_mp4, (now_ts - 60.0, now_ts - 60.0))
+            with self.assertRaises(ui.UIError) as ctx_stale:
+                ui._verify_exported_mp4(
+                    pr_mp4,
+                    started_at=now_ts + 0.5,
+                    pre_render_since=now_ts - 8.0,
+                )
+            self.assertIn("predates", str(ctx_stale.exception).lower())
         finally:
             os.environ.pop("JIANYING_FOCUS_LOCK_PATH", None)
 

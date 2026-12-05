@@ -1191,6 +1191,7 @@ def _verify_exported_mp4(
     path: Path | None,
     *,
     started_at: float,
+    pre_render_since: float | None = None,
     expected_res: str | None = None,
     expected_fps: str | None = None,
 ) -> dict[str, Any]:
@@ -1200,7 +1201,15 @@ def _verify_exported_mp4(
     st = path.stat()
     if st.st_size <= 0:
         raise UIError(f"Exported file is empty (0 bytes): {path}")
-    if st.st_mtime < started_at - 2.0:
+    # JianYing Pro 11.9+ may background pre-render the MP4 while the Export dialog is open and atomically
+    # rename() it onto the output path when ExportOkBtn is clicked (preserving pre-render mtime while updating ctime).
+    is_fresh_mtime = st.st_mtime >= started_at - 2.0
+    is_prerender_rename = (
+        pre_render_since is not None
+        and st.st_mtime >= pre_render_since - 2.0
+        and (IS_WIN or st.st_ctime >= started_at - 2.0)
+    )
+    if not (is_fresh_mtime or is_prerender_rename):
         raise UIError(
             f"Exported file {path} predates this export run (mtime={st.st_mtime:.2f} < started_at={started_at:.2f})."
         )
@@ -1593,10 +1602,18 @@ def _select_combobox_popup_option(
     option_label: str,
 ) -> str:
     """Click a Qt ComboBox in parent_win (foreground), locate its layer-8 popup, and click option_label."""
+    ensure_jianying_frontmost(pid, stage=f"combobox:{option_label}", settle=0.35)
+    # Explicitly raise parent_win (e.g. Export dialog) above the main editor window before clicking
+    cua_call("bring_to_front", {"pid": pid, "window_id": parent_win["window_id"]}, allow_fail=True)
+    time.sleep(0.25)
+    # Refresh parent_win bounds after frontmost activation in case window moved/re-appeared
+    refreshed = next((w for w in list_jianying_windows(pid) if w["window_id"] == parent_win["window_id"]), None)
+    if refreshed:
+        parent_win = refreshed
     known_onscreen_ids = {
         w["window_id"]
         for w in list_jianying_windows(pid)
-        if w.get("is_on_screen")
+        if w.get("is_on_screen") or (not IS_WIN and w.get("layer", 0) == 0)
     }
     known_onscreen_ids.add(parent_win["window_id"])
     click_frame_center(pid, parent_win, trigger_frame, delivery_mode="foreground")
@@ -1606,11 +1623,15 @@ def _select_combobox_popup_option(
     while time.time() < deadline:
         time.sleep(0.35)
         for w in list_jianying_windows(pid):
+            wb = w.get("bounds") or {}
+            w_w = wb.get("width", 0)
+            w_h = wb.get("height", 0)
             if (
                 w["window_id"] not in known_onscreen_ids
                 and w.get("is_on_screen")
-                and (w.get("bounds") or {}).get("height", 0) >= 60
-                and (w.get("bounds") or {}).get("width", 0) >= 80
+                and w_h >= 40
+                and w_w >= 60
+                and (IS_WIN or (w.get("layer", 0) > 0 and w_w <= 600))
             ):
                 pst = cua_call(
                     "get_window_state",
@@ -3862,6 +3883,7 @@ def _export_via_pyjianying_win(args: argparse.Namespace) -> int:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
+    cmd_started_at = time.time()
     backend = getattr(args, "backend", "auto")
     cua_available = bool(Path(CUA_BIN).exists() or shutil.which(CUA_BIN))
     if backend == "pyjianying" or (backend == "auto" and IS_WIN and not cua_available):
@@ -4003,6 +4025,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                 media_info = _verify_exported_mp4(
                     found_mp4,
                     started_at=t0,
+                    pre_render_since=cmd_started_at,
                     expected_res=args.res,
                     expected_fps=args.fps,
                 )
@@ -4084,6 +4107,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         media_info = _verify_exported_mp4(
             detected_out,
             started_at=t0,
+            pre_render_since=cmd_started_at,
             expected_res=args.res,
             expected_fps=args.fps,
         )
