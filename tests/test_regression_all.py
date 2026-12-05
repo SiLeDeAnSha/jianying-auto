@@ -965,6 +965,92 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
         finally:
             os.environ.pop("JIANYING_FOCUS_LOCK_PATH", None)
 
+    def test_v180_modular_jy_ui_and_win11_home_ocr_scroll(self) -> None:
+        # 1. Verify modular scripts/jy_ui/ decomposition and facade sync
+        from jy_ui import batch as jy_batch, core as jy_core, export as jy_export, inspector as jy_inspector, timeline as jy_timeline
+        self.assertIs(ui.core, jy_core)
+        self.assertIs(ui.timeline, jy_timeline)
+        self.assertIs(ui.export, jy_export)
+        self.assertIs(ui.inspector, jy_inspector)
+        self.assertIs(ui.batch, jy_batch)
+
+        # 2. Verify pluggable export backend registry
+        called_custom: list[str] = []
+
+        def fake_backend(args):
+            called_custom.append(str(args.draft))
+            return 0
+
+        ui.register_export_backend("custom_headless", fake_backend)
+        try:
+            rc = ui.cmd_export(argparse.Namespace(backend="custom_headless", draft="demo_headless"))
+            self.assertEqual(rc, 0)
+            self.assertEqual(called_custom, ["demo_headless"])
+        finally:
+            ui.EXPORT_BACKENDS.pop("custom_headless", None)
+
+        # 3. Verify Win11 Home OCR DPI-aware tall resize, valid scroll schema (no delta_y), and ellipsis/1<->l matching
+        scroll_payloads: list[dict] = []
+        resize_payloads: list[dict] = []
+        ocr_calls = {"n": 0}
+        home_win = {"window_id": 100, "title": "剪映专业版", "bounds": {"x": -100, "y": 30, "width": 2200, "height": 900}, "is_on_screen": True}
+        ed_win = {"window_id": 200, "title": "剪映专业版", "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "is_on_screen": True}
+        clicked = {"done": False}
+
+        def fake_cua(tool, payload, **_k):
+            if tool == "get_screen_size":
+                return {"width": 1920, "height": 1080, "scale_factor": 2.0}
+            if tool == "set_window_frame":
+                resize_payloads.append(payload)
+                return {"ok": True}
+            if tool == "get_window_state":
+                return {"observations": []}
+            if tool == "scroll":
+                scroll_payloads.append(payload)
+                return {"ok": True}
+            if tool == "click":
+                clicked["done"] = True
+                return {"ok": True}
+            return {"ok": True}
+
+        def fake_win_ocr(_pid, _wid):
+            ocr_calls["n"] += 1
+            if ocr_calls["n"] == 1:
+                return ({"screenshot_width": 2200, "screenshot_height": 1850}, [{"text": "发现更多", "x": 400, "y": 400, "w": 120, "h": 30}], "")
+            return (
+                {"screenshot_width": 2200, "screenshot_height": 1850},
+                [
+                    {"text": "本地草稿", "x": 380, "y": 1100, "w": 120, "h": 30},
+                    {"text": "vl6wi...utest", "x": 420, "y": 1400, "w": 180, "h": 28},
+                ],
+                "",
+            )
+
+        def fake_list_wins(_pid):
+            return [home_win, ed_win] if clicked["done"] else [home_win]
+
+        with mock.patch.object(ui, "IS_WIN", True), \
+             mock.patch.object(ui, "IS_MAC", False), \
+             mock.patch.object(ui, "ALLOW_FOREGROUND", True), \
+             mock.patch.object(ui, "ensure_cua_daemon"), \
+             mock.patch.object(ui, "get_main_pid", return_value=99), \
+             mock.patch.object(ui, "_dismiss_blocking_modals"), \
+             mock.patch.object(ui, "_close_known_popups"), \
+             mock.patch.object(ui, "activate_app"), \
+             mock.patch.object(ui, "classify_windows", return_value={"home_window": home_win, "editor_window": None}), \
+             mock.patch.object(ui, "list_jianying_windows", side_effect=fake_list_wins), \
+             mock.patch.object(ui, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(ui, "_win_ocr_window", side_effect=fake_win_ocr), \
+             mock.patch.object(ui.time, "sleep"):
+            res = ui._open_draft_internal("v16_win11_gpu_test", wait_sec=5.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["editor_window_id"], 200)
+        self.assertTrue(resize_payloads and resize_payloads[0]["height"] >= 1800, "Must resize tall on 4K 200% DPI")
+        self.assertEqual(len(scroll_payloads), 1)
+        self.assertEqual(scroll_payloads[0].get("direction"), "down")
+        self.assertIn("amount", scroll_payloads[0])
+        self.assertNotIn("delta_y", scroll_payloads[0], "Must use valid cua-driver scroll schema (direction/amount)")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

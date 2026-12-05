@@ -7,7 +7,7 @@
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)](https://www.microsoft.com/windows)
 [![Python](https://img.shields.io/badge/python-3.12+-blue)](https://www.python.org/)
 [![JianYing Pro](https://img.shields.io/badge/JianYing%20Pro-11.8%2B%20%2F%2011.9%20Verified-00d4aa)](https://www.capcut.cn/)
-[![Release](https://img.shields.io/badge/Release-v1.7.1-orange)](https://github.com/SiLeDeAnSha/jianying-auto/releases)
+[![Release](https://img.shields.io/badge/Release-v1.8.0-orange)](https://github.com/SiLeDeAnSha/jianying-auto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -62,11 +62,17 @@ jianying-auto/
 │   ├── build_from_plan.py       # 声明式分镜原子建稿器（JSON -> 临时目录校验 -> 原子发布/失败回滚 + 领导完整职务红线）
 │   ├── plan_tools.py            # 单镜局部热替换（保护共享别名）与未使用备选素材推荐 CLI
 │   ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4 / check-leaders）
-│   ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（17 个子命令，含声明式 batch、跨进程防抢屏锁、双后端导出保护 & WinRT OCR）
+│   ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI 薄门面（17 个子命令，100% 兼容外部脚本与单测）
+│   ├── jy_ui/                   # 模块化 UI 桥接核心包（严格无环 5 层：core -> timeline -> export -> inspector -> batch）
+│   │   ├── core.py              # 平台探测、Focus-Guard 跨进程防抢屏锁、cua-driver IPC 与窗口生命周期
+│   │   ├── timeline.py          # 双端打开草稿（含 Win11 4K DPI 自适应 + OCR 滚屏重扫）、精准 seek/preview 与多选
+│   │   ├── export.py            # macOS CUA / Win11 Ctrl+E+WinRT OCR / pyjianying 导出、预渲染兼容与可插拔后端注册表
+│   │   ├── inspector.py         # 右面板开关、AI 防抖、SpinBox 剪贴板探焦粘贴、在线素材库与全品类商用 OCR
+│   │   └── batch.py             # 声明式 batch 批处理、原子 checkpoint、跨草稿身份锁与 CLI 解析入口
 │   ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
 │   └── check_env.py             # 双平台环境与加载路径自检、UI 冒烟（--ui-smoke）与跨草稿安全缓存盘点清理（--disk-audit / --prune-cache）
 └── tests/
-    └── test_regression_all.py   # 15 项全链路回归测试（临时草稿根 + FFmpeg 合成媒体 + 符号链接 + Mock UI，macOS/Win11 双端通过）
+    └── test_regression_all.py   # 16 项全链路回归测试（临时草稿根 + FFmpeg 合成媒体 + 符号链接 + Mock UI，macOS/Win11 双端通过）
 ```
 
 ---
@@ -115,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 # 1) 查看当前生效的脚本路径、依赖版本与草稿目录
 .venv/bin/python scripts/check_env.py          # Windows: .\.venv\Scripts\python.exe scripts\check_env.py
 
-# 2) 运行 15 项全链路回归测试（仅使用临时目录与 FFmpeg 合成媒体，不碰正式草稿）
+# 2) 运行 16 项全链路回归测试（仅使用临时目录与 FFmpeg 合成媒体，不碰正式草稿）
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
