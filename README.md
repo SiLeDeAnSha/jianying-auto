@@ -178,7 +178,7 @@ python scripts/draft_tools.py inspect
 | `zoom-fit` | 一键缩放时间轴至全景（优先发原生 `Shift+Z` 快捷键，失败再回退工具栏按钮） | `python scripts/jianying_ui.py zoom-fit` |
 | `seek` | 播放头精准卡点（按秒数/时间码闭环校准，或按片段起止边缘） | `python scripts/jianying_ui.py seek --to 2.5` / `--clip clip2.mp4 --edge start` |
 | `preview-frames` | 自动跳转关键时间点截取剪映预览画布并拼接视觉质检总图（支持 `--times` 或 `--count` 均分抽点） | `python scripts/jianying_ui.py preview-frames -o preview.png --count 8` |
-| `add-resource` | 全能在线资源库添加（自动翻页 `>>`/`<<`、下载、过滤空名功能弹窗、支持 `--at` / `--at-clip` 卡点） | `python scripts/jianying_ui.py add-resource --tab 音频 --category 音效库 --name "唰" --at 2.5` |
+| `add-resource` | 全能在线资源库添加（自动翻页 `>>`/`<<`、下载、过滤空名功能弹窗、读取预览栏 `不可商用` 非阻断提醒、支持 `--at` / `--at-clip` 卡点） | `python scripts/jianying_ui.py add-resource --tab 音频 --category 音效库 --name "唰" --at 2.5` |
 | `stabilize` | 支持单片段或 `--clips` / `--exclude` 一次性 `Cmd/Ctrl+点击` 批量多选并幂等开启原生 AI 防抖（`--state on\|off\|toggle`） | `python scripts/jianying_ui.py --allow-foreground stabilize --clips all --exclude "0092,C0024" --state on` |
 | `toggle-panel` | 通用右侧属性面板开关与下拉选择（支持 `--panel screen\|audio\|speed\|adjust`、`--clips` 批量多选、PNG 青色复选框幂等防反关；Windows 11.9+ 自动走 WinRT OCR 中文匹配） | `python scripts/jianying_ui.py --allow-foreground toggle-panel --panel audio --clip "C0024" --group automationdenoiseSwitch --state on` |
 | `set-param` | 通过 SpinBox 数字输入框直填精确数值（严禁点 `▲/▼` 步进或拖滑块；支持 `--clips` 批量直填、Windows WinRT OCR 定位与 `--verify` 回读校验） | `python scripts/jianying_ui.py --allow-foreground set-param --panel audio --clip "C0024" --slot 1 --value 0.1` |
@@ -189,7 +189,7 @@ python scripts/draft_tools.py inspect
 
 ## 关键避坑与客观边界
 
-1. **字体版权铁律（防侵权）**：仅允许使用**明确免费可商用字体**（如思源黑体/宋体、阿里巴巴普惠体、站酷免费商用系列、HarmonyOS Sans、MiSans、台北黑体等）或**剪映内置且在当前会员授权范围内的字体**；严禁私自调用未授权的第三方商业字库。
+1. **全品类版权提醒（非一刀切）**：覆盖**字体、配乐、音效、贴纸、花字、特效、转场、模板与素材库图/视频**。默认优先选用明确免费可商用字体（如思源系列、阿里巴巴普惠体、站酷免费商用系列、HarmonyOS Sans、MiSans、得意黑、台北黑体）及标注「可商用」的音频/素材；若选用的任意资源在剪映预览栏标注「不可商用」或商用授权不明，**不强行阻断**，而是主动向用户发出版权提醒并提供可商用备选，由用户拍板决定保留或替换。
 2. **批量多选与输入框直填（默认按 VIP 账号放行）**：
    - 多个片段施加同类操作（如批量防抖、批量调音量/淡入淡出）务必用 `--clips` / `--exclude` 一次性多选后单次触发，避免逐段循环点击；全局调色优先用「调节片段」或复制/粘贴属性（macOS `⌥⌘C/V` · Win `Ctrl+Alt+C/V`）。
    - 所有滑块参数一律通过 `set-param` 双击数字框直填精确值，严禁反复点击 `▲/▼` 步进或拖拽滑块。

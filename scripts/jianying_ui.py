@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -76,10 +77,83 @@ KEEP_SESSION = False
 ALLOW_FOREGROUND = False
 FOCUS_GUARD = True
 FOCUS_GUARD_MOUSE_DRIFT_PX = 40.0
+FOCUS_RESUME_AUTHORIZED = False
+FOCUS_LOCK_TTL_SEC = 1800.0
 _FG_ACTIVATED_ONCE = False
 _LAST_SCRIPT_CURSOR_PX: tuple[float, float] | None = None
+_IN_FOCUS_GUARD_CHECK = False
 PERSISTENT_SESSION_NAME = "jianying-work"
 _CURSOR_HIDDEN_SESSIONS: set[str] = set()
+
+INTERACTIVE_CUA_TOOLS = frozenset({
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "scroll",
+    "set_value",
+})
+POINTER_CUA_TOOLS = frozenset({"click", "double_click", "right_click", "drag", "scroll"})
+
+
+def _focus_lock_path() -> Path:
+    override = os.environ.get("JIANYING_FOCUS_LOCK_PATH")
+    if override:
+        return Path(override)
+    return Path(tempfile.gettempdir()) / "jianying_ui_focus_paused.lock"
+
+
+def _read_focus_pause_lock() -> dict[str, Any] | None:
+    p = _focus_lock_path()
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        ts = float(data.get("timestamp", 0.0))
+        if ts > 0 and (time.time() - ts) > FOCUS_LOCK_TTL_SEC:
+            p.unlink(missing_ok=True)
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _write_focus_pause_lock(
+    *,
+    reason: str,
+    frontmost: str,
+    stage: str,
+    drift_px: float | None = None,
+) -> None:
+    p = _focus_lock_path()
+    payload: dict[str, Any] = {
+        "timestamp": time.time(),
+        "pid": os.getpid(),
+        "reason": reason,
+        "frontmost": frontmost,
+        "stage": stage,
+    }
+    if drift_px is not None:
+        payload["drift_px"] = drift_px
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _clear_focus_pause_lock() -> None:
+    try:
+        _focus_lock_path().unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _hide_agent_cursor_once() -> None:
@@ -205,6 +279,7 @@ class FocusYieldedError(UIError):
         drift_px: float | None = None,
         completed: list[str] | None = None,
         remaining: list[str] | None = None,
+        checkpoint_file: str | None = None,
     ):
         self.frontmost = frontmost or "unknown"
         self.stage = stage
@@ -212,8 +287,11 @@ class FocusYieldedError(UIError):
         self.drift_px = drift_px
         self.completed = list(completed) if completed else []
         self.remaining = list(remaining) if remaining else []
+        self.checkpoint_file = checkpoint_file
         if reason == "user_moved_mouse":
             msg = f"Paused automatically because user manually moved the mouse (drift={drift_px}px > {FOCUS_GUARD_MOUSE_DRIFT_PX}px, stage={stage!r})."
+        elif reason == "focus_paused_lock":
+            msg = f"Paused automatically by cross-process Focus-Guard lock (frontmost={self.frontmost!r}, stage={stage!r}). Switch back to JianyingPro or pass --resume-focus after user confirmation."
         else:
             msg = f"Paused automatically because user switched foreground away from JianyingPro (frontmost={self.frontmost!r}, stage={stage!r})."
         super().__init__(msg)
@@ -254,39 +332,75 @@ def check_focus_guard(
     completed: list[str] | None = None,
     remaining: list[str] | None = None,
 ) -> None:
-    """Pause immediately if user switched foreground away from JianyingPro OR manually moved the mouse > 40px."""
-    if not FOCUS_GUARD:
+    """Pause immediately if cross-process pause lock is active, user left JianyingPro, or mouse drifted > 40px."""
+    global _IN_FOCUS_GUARD_CHECK
+    if not FOCUS_GUARD or _IN_FOCUS_GUARD_CHECK:
         return
-    if not _is_jianying_frontmost():
-        name, bid = _frontmost_app_info()
-        label = f"{name} ({bid})" if (name and bid) else (name or bid or "other app")
-        raise FocusYieldedError(
-            frontmost=label,
-            stage=stage,
-            reason="user_left_foreground",
-            completed=completed,
-            remaining=remaining,
-        )
-    if _LAST_SCRIPT_CURSOR_PX is not None:
-        cur_xy = _get_cursor_xy()
-        if cur_xy is not None:
-            dx = cur_xy[0] - _LAST_SCRIPT_CURSOR_PX[0]
-            dy = cur_xy[1] - _LAST_SCRIPT_CURSOR_PX[1]
-            dist = (dx * dx + dy * dy) ** 0.5
-            if dist > FOCUS_GUARD_MOUSE_DRIFT_PX:
-                raise FocusYieldedError(
-                    frontmost="JianyingPro",
-                    stage=stage,
-                    reason="user_moved_mouse",
-                    drift_px=round(dist, 1),
-                    completed=completed,
-                    remaining=remaining,
-                )
+    _IN_FOCUS_GUARD_CHECK = True
+    try:
+        # 1. Cross-process pause lock ALWAYS blocks foreground input until explicitly cleared via --resume-focus
+        lock = _read_focus_pause_lock()
+        if lock and not FOCUS_RESUME_AUTHORIZED:
+            name, bid = _frontmost_app_info()
+            label = f"{name} ({bid})" if (name and bid) else (name or bid or lock.get("frontmost") or "other app")
+            raise FocusYieldedError(
+                frontmost=label,
+                stage=stage or f"locked_from:{lock.get('stage', '')}",
+                reason="focus_paused_lock",
+                completed=completed,
+                remaining=remaining,
+            )
+        # 2. Foreground ownership check
+        if not _is_jianying_frontmost():
+            name, bid = _frontmost_app_info()
+            label = f"{name} ({bid})" if (name and bid) else (name or bid or "other app")
+            _write_focus_pause_lock(reason="user_left_foreground", frontmost=label, stage=stage)
+            raise FocusYieldedError(
+                frontmost=label,
+                stage=stage,
+                reason="user_left_foreground",
+                completed=completed,
+                remaining=remaining,
+            )
+        # 3. Manual mouse drift check
+        if _LAST_SCRIPT_CURSOR_PX is not None:
+            cur_xy = _get_cursor_xy()
+            if cur_xy is not None:
+                dx = cur_xy[0] - _LAST_SCRIPT_CURSOR_PX[0]
+                dy = cur_xy[1] - _LAST_SCRIPT_CURSOR_PX[1]
+                dist = (dx * dx + dy * dy) ** 0.5
+                if dist > FOCUS_GUARD_MOUSE_DRIFT_PX:
+                    _write_focus_pause_lock(
+                        reason="user_moved_mouse",
+                        frontmost="JianyingPro",
+                        stage=stage,
+                        drift_px=round(dist, 1),
+                    )
+                    raise FocusYieldedError(
+                        frontmost="JianyingPro",
+                        stage=stage,
+                        reason="user_moved_mouse",
+                        drift_px=round(dist, 1),
+                        completed=completed,
+                        remaining=remaining,
+                    )
+    finally:
+        _IN_FOCUS_GUARD_CHECK = False
 
 
 def ensure_jianying_frontmost(pid: int, *, stage: str = "", settle: float = 0.45) -> None:
-    """Allow bringing JianyingPro forward at most ONCE per invocation; if user leaves afterwards, yield immediately."""
+    """Allow bringing JianyingPro forward at most ONCE per authorized session; honor cross-process pause lock."""
     global _FG_ACTIVATED_ONCE
+    if FOCUS_GUARD:
+        lock = _read_focus_pause_lock()
+        if lock and not FOCUS_RESUME_AUTHORIZED:
+            name, bid = _frontmost_app_info()
+            label = f"{name} ({bid})" if (name and bid) else (name or bid or lock.get("frontmost") or "other app")
+            raise FocusYieldedError(
+                frontmost=label,
+                stage=stage or f"locked_from:{lock.get('stage', '')}",
+                reason="focus_paused_lock",
+            )
     if _is_jianying_frontmost():
         _FG_ACTIVATED_ONCE = True
         return
@@ -409,7 +523,68 @@ def _is_checkbox_checked_in_png(
 
 
 POPUP_TITLE_KEYWORDS = ("版本更新", "数据图表", "更新", "升级", "VIP", "会员", "公告", "活动", "提示")
-POPUP_DISMISS_LABELS = ("automationcloseBtn", "automationcancel", "暂不更新", "稍后再说", "跳过", "关闭", "取消")
+POPUP_DISMISS_LABELS = ("automationcloseBtn", "automationcancelBtn", "automationcancel", "暂不更新", "稍后再说", "跳过", "关闭", "取消")
+MODAL_SHEET_TITLES = frozenset({"打开", "Open", "存储", "Save"})
+
+
+def _dismiss_blocking_modals(pid: int, *, max_rounds: int = 5) -> list[dict[str, Any]]:
+    """Dismiss on-screen modal sheets/alerts (layer > 0, e.g. missing preset path / NSOpenPanel) blocking Home or Editor."""
+    dismissed: list[dict[str, Any]] = []
+    for _ in range(max_rounds):
+        wins = list_jianying_windows(pid)
+        blockers = [
+            w for w in wins
+            if w.get("is_on_screen")
+            and int(w.get("layer") or 0) > 0
+            and (w.get("bounds") or {}).get("width", 0) >= 180
+            and (w.get("bounds") or {}).get("height", 0) >= 80
+            and not (w.get("title") or "").strip().startswith("导出")
+        ]
+        if not blockers:
+            break
+        # Dismiss topmost modal first (highest z_index)
+        blockers.sort(key=lambda w: int(w.get("z_index") or 0), reverse=True)
+        progressed = False
+        for w in blockers:
+            wid = w["window_id"]
+            title = (w.get("title") or "").strip()
+            st = cua_call(
+                "get_window_state",
+                {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 120, "include_screenshot": False},
+                allow_fail=True,
+            )
+            tree_md = str(st.get("tree_markdown") or "")
+            cands = (st.get("elements") or []) + (st.get("observations") or [])
+            acted = False
+            # 1) macOS file sheets (GoToWindow / open-panel / 打开) dismiss cleanly with Escape
+            is_sheet = (
+                title in MODAL_SHEET_TITLES
+                or "AXSheet" in tree_md
+                or "GoToWindow" in tree_md
+                or "open-panel" in tree_md
+            )
+            if not is_sheet:
+                for cand in cands:
+                    lbl = (cand.get("label") or cand.get("title") or "").strip()
+                    if lbl in POPUP_DISMISS_LABELS and cand.get("frame"):
+                        try:
+                            click_frame_center(pid, w, cand["frame"], delivery_mode="background")
+                            dismissed.append({"window_id": wid, "title": title, "action": f"click:{lbl}"})
+                            acted = True
+                            break
+                        except Exception:
+                            pass
+            if not acted:
+                cua_call("press_key", {"pid": pid, "window_id": wid, "key": "escape", "delivery_mode": "background"}, allow_fail=True)
+                dismissed.append({"window_id": wid, "title": title, "action": "escape_sheet" if is_sheet else "escape"})
+                acted = True
+            if acted:
+                progressed = True
+                time.sleep(0.35)
+                break
+        if not progressed:
+            break
+    return dismissed
 
 
 def _close_known_popups(pid: int) -> list[str]:
@@ -448,7 +623,13 @@ def _close_known_popups(pid: int) -> list[str]:
     return closed
 
 
+_EMIT_SINK: list[dict[str, Any]] | None = None
+
+
 def _emit(payload: dict[str, Any], code: int = 0) -> int:
+    if _EMIT_SINK is not None:
+        _EMIT_SINK.append(payload)
+        return code
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return code
 
@@ -479,6 +660,27 @@ def cua_call(tool: str, args: dict[str, Any], *, allow_fail: bool = False) -> di
         _hide_agent_cursor_once()
     payload = dict(args)
     payload["session"] = SESSION
+
+    # Hard Focus-Guard enforcement directly at the cua_call boundary so no caller can bypass it
+    is_fg_interactive = False
+    if FOCUS_GUARD and not _IN_FOCUS_GUARD_CHECK:
+        if tool == "bring_to_front":
+            lock = _read_focus_pause_lock()
+            if lock and not FOCUS_RESUME_AUTHORIZED:
+                name, bid = _frontmost_app_info()
+                label = f"{name} ({bid})" if (name and bid) else (name or bid or lock.get("frontmost") or "other app")
+                raise FocusYieldedError(frontmost=label, stage="cua_call:bring_to_front", reason="focus_paused_lock")
+            if not _is_jianying_frontmost():
+                if not ALLOW_FOREGROUND:
+                    raise UIError("Refused cua_call('bring_to_front') without --allow-foreground.")
+                if _FG_ACTIVATED_ONCE:
+                    check_focus_guard(stage="cua_call:bring_to_front")
+        elif tool in INTERACTIVE_CUA_TOOLS:
+            dmode = str(payload.get("delivery_mode") or "foreground").lower()
+            if dmode != "background":
+                is_fg_interactive = True
+                check_focus_guard(stage=f"cua_call:{tool}")
+
     for attempt in range(3):
         proc = subprocess.run(
             [CUA_BIN, "call", tool, json.dumps(payload)],
@@ -508,9 +710,12 @@ def cua_call(tool: str, args: dict[str, Any], *, allow_fail: bool = False) -> di
         raise UIError(f"cua-driver {tool} failed ({proc.returncode}): {err_text}")
     stdout_s = (proc.stdout or "").strip()
     try:
-        return json.loads(stdout_s) if stdout_s else {}
+        res = json.loads(stdout_s) if stdout_s else {}
     except json.JSONDecodeError:
-        return {"raw": stdout_s, "stderr": (proc.stderr or "").strip()}
+        res = {"raw": stdout_s, "stderr": (proc.stderr or "").strip()}
+    if is_fg_interactive and tool in POINTER_CUA_TOOLS and isinstance(res, dict) and not res.get("code") and not res.get("refusal"):
+        _record_script_cursor()
+    return res
 
 
 WIN_OCR_SCRIPT = Path(__file__).resolve().parent / "win_ocr.ps1"
@@ -787,11 +992,19 @@ def click_frame_center(
 
 
 def activate_app(pid: int, settle: float = 0.7) -> None:
-    global _FG_ACTIVATED_ONCE
+    global _FG_ACTIVATED_ONCE, _LAST_SCRIPT_CURSOR_PX
+    if FOCUS_GUARD:
+        lock = _read_focus_pause_lock()
+        if lock and not FOCUS_RESUME_AUTHORIZED:
+            name, bid = _frontmost_app_info()
+            label = f"{name} ({bid})" if (name and bid) else (name or bid or lock.get("frontmost") or "other app")
+            raise FocusYieldedError(frontmost=label, stage="activate_app_blocked_by_lock", reason="focus_paused_lock")
     if not ALLOW_FOREGROUND:
         raise UIError("Refused to activate JianyingPro without --allow-foreground (strict no-focus-steal mode).")
-    if _FG_ACTIVATED_ONCE and FOCUS_GUARD and not _is_jianying_frontmost():
+    if FOCUS_GUARD and _FG_ACTIVATED_ONCE and not _is_jianying_frontmost():
         check_focus_guard(stage="activate_app_blocked_reacquire")
+    if FOCUS_RESUME_AUTHORIZED:
+        _clear_focus_pause_lock()
     if IS_MAC:
         subprocess.run(
             ["osascript", "-e", f'tell application "{JIANYING_APP}" to activate'],
@@ -800,6 +1013,7 @@ def activate_app(pid: int, settle: float = 0.7) -> None:
     cua_call("bring_to_front", {"pid": pid}, allow_fail=True)
     _FG_ACTIVATED_ONCE = True
     time.sleep(settle)
+    _LAST_SCRIPT_CURSOR_PX = _get_cursor_xy()
 
 
 def stop_jianying(timeout: float = 10.0) -> bool:
@@ -855,6 +1069,8 @@ def launch_and_wait_home(wait_sec: float = 25.0) -> dict[str, Any]:
     while time.time() < deadline:
         pid = get_main_pid()
         if pid:
+            _dismiss_blocking_modals(pid)
+            _close_known_popups(pid)
             state = classify_windows(pid)
             if state["home_window"] and state["drafts_visible"]:
                 return state
@@ -862,9 +1078,26 @@ def launch_and_wait_home(wait_sec: float = 25.0) -> dict[str, Any]:
     raise UIError(f"JianyingPro Home screen did not become ready within {wait_sec}s (pid={pid})")
 
 
+def _parse_fps_value(rate_str: str | None) -> float | None:
+    if not rate_str or rate_str in ("0/0", "N/A"):
+        return None
+    if "/" in rate_str:
+        n, d = rate_str.split("/", 1)
+        try:
+            df = float(d)
+            return round(float(n) / df, 3) if df > 0 else None
+        except ValueError:
+            return None
+    try:
+        return round(float(rate_str), 3)
+    except ValueError:
+        return None
+
+
 def probe_mp4(path: Path) -> dict[str, Any]:
-    info: dict[str, Any] = {"path": str(path), "size_bytes": path.stat().st_size}
+    info: dict[str, Any] = {"path": str(path), "size_bytes": path.stat().st_size, "probe_ok": False}
     if not FFPROBE_BIN or not Path(FFPROBE_BIN).exists():
+        info["probe_error"] = "ffprobe binary not found"
         return info
     proc = subprocess.run(
         [
@@ -874,7 +1107,7 @@ def probe_mp4(path: Path) -> dict[str, Any]:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,r_frame_rate",
+            "stream=codec_name,width,height,avg_frame_rate,r_frame_rate",
             "-show_entries",
             "format=duration,size",
             "-of",
@@ -884,19 +1117,187 @@ def probe_mp4(path: Path) -> dict[str, Any]:
         capture_output=True,
         text=True,
     )
-    if proc.returncode == 0:
-        data = json.loads(proc.stdout)
-        streams = data.get("streams") or []
-        fmt = data.get("format") or {}
-        if streams:
-            s0 = streams[0]
-            info["codec"] = s0.get("codec_name")
-            info["width"] = s0.get("width")
-            info["height"] = s0.get("height")
-            info["r_frame_rate"] = s0.get("r_frame_rate")
-        if fmt.get("duration") is not None:
+    if proc.returncode != 0:
+        info["probe_error"] = (proc.stderr or proc.stdout or f"ffprobe exit {proc.returncode}").strip()
+        return info
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        info["probe_error"] = f"invalid ffprobe json: {exc}"
+        return info
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    if streams:
+        s0 = streams[0]
+        info["codec"] = s0.get("codec_name")
+        info["width"] = int(s0.get("width") or 0)
+        info["height"] = int(s0.get("height") or 0)
+        info["avg_frame_rate"] = s0.get("avg_frame_rate")
+        info["r_frame_rate"] = s0.get("r_frame_rate")
+        info["fps"] = _parse_fps_value(s0.get("avg_frame_rate")) or _parse_fps_value(s0.get("r_frame_rate"))
+    if fmt.get("duration") is not None:
+        try:
             info["duration_sec"] = round(float(fmt["duration"]), 3)
+        except ValueError:
+            pass
+    info["probe_ok"] = bool(
+        streams
+        and int(info.get("width") or 0) > 0
+        and int(info.get("height") or 0) > 0
+        and float(info.get("duration_sec") or 0.0) > 0.0
+    )
+    if not info["probe_ok"] and "probe_error" not in info:
+        info["probe_error"] = "no valid video stream or duration <= 0"
     return info
+
+
+RES_SHORT_SIDE_PX: dict[str, int] = {
+    "480p": 480,
+    "720p": 720,
+    "1080p": 1080,
+    "2k": 1440,
+    "4k": 2160,
+}
+
+
+def _backup_existing_output(path: Path | None) -> Path | None:
+    if path is None or not path.exists():
+        return None
+    backup = path.with_name(f".{path.stem}.bak_{os.getpid()}_{int(time.time() * 1000)}{path.suffix}")
+    os.replace(path, backup)
+    return backup
+
+
+def _restore_backup_output(backup: Path | None, original: Path | None) -> None:
+    if backup is None or original is None or not backup.exists():
+        return
+    try:
+        if original.exists():
+            original.unlink()
+        os.replace(backup, original)
+    except OSError:
+        pass
+
+
+def _cleanup_backup_output(backup: Path | None) -> None:
+    if backup is not None and backup.exists():
+        try:
+            backup.unlink()
+        except OSError:
+            pass
+
+
+def _verify_exported_mp4(
+    path: Path | None,
+    *,
+    started_at: float,
+    expected_res: str | None = None,
+    expected_fps: str | None = None,
+) -> dict[str, Any]:
+    """Verify exported output exists, was created during this export run, is ffprobe-valid, and matches res/fps."""
+    if path is None or not path.exists() or not path.is_file():
+        raise UIError(f"Export did not produce a verifiable output video file (path={path}).")
+    st = path.stat()
+    if st.st_size <= 0:
+        raise UIError(f"Exported file is empty (0 bytes): {path}")
+    if st.st_mtime < started_at - 2.0:
+        raise UIError(
+            f"Exported file {path} predates this export run (mtime={st.st_mtime:.2f} < started_at={started_at:.2f})."
+        )
+    media_info = probe_mp4(path)
+    if not media_info.get("probe_ok"):
+        raise UIError(
+            f"Exported file {path} failed ffprobe verification: {media_info.get('probe_error', 'invalid video stream')}"
+        )
+    if expected_res and expected_res.lower() in RES_SHORT_SIDE_PX:
+        want_short = RES_SHORT_SIDE_PX[expected_res.lower()]
+        w = int(media_info.get("width") or 0)
+        h = int(media_info.get("height") or 0)
+        got_short = min(w, h)
+        if abs(got_short - want_short) > 16:
+            raise UIError(
+                f"Exported resolution mismatch: requested {expected_res} (short side {want_short}px), "
+                f"got {w}x{h} (short side {got_short}px)."
+            )
+    if expected_fps:
+        want_fps = float(expected_fps)
+        got_fps = media_info.get("fps")
+        if got_fps is None or abs(float(got_fps) - want_fps) > 0.6:
+            raise UIError(
+                f"Exported FPS mismatch: requested {want_fps}fps, got {got_fps}fps "
+                f"(r_frame_rate={media_info.get('r_frame_rate')}, avg_frame_rate={media_info.get('avg_frame_rate')})."
+            )
+    return media_info
+
+
+def _extract_win_ocr_export_path(ocr_items: list[dict[str, Any]]) -> Path | None:
+    for it in ocr_items:
+        txt = str(it.get("text") or "").strip()
+        m = re.search(r"([A-Za-z]:[\\/][^\r\n]+?\.(?:mp4|mov))", txt, re.IGNORECASE)
+        if m:
+            return Path(m.group(1))
+    return None
+
+
+def _snapshot_mp4_dirs(dirs: list[Path]) -> dict[Path, tuple[float, int]]:
+    snap: dict[Path, tuple[float, int]] = {}
+    for sd in dirs:
+        if not sd.exists():
+            continue
+        for p in sd.glob("*.mp4"):
+            try:
+                st = p.stat()
+                snap[p.resolve()] = (st.st_mtime, st.st_size)
+            except OSError:
+                continue
+    return snap
+
+
+def _find_new_win_export_mp4(
+    dirs: list[Path],
+    pre_snap: dict[Path, tuple[float, int]],
+    *,
+    started_at: float,
+    draft_stem: str,
+    ocr_target: Path | None = None,
+) -> Path | None:
+    """Identify an MP4 that strictly belongs to the current Windows OCR export run."""
+    if ocr_target is not None and ocr_target.exists():
+        res = ocr_target.resolve()
+        st = res.stat()
+        prev = pre_snap.get(res)
+        if st.st_size > 10_000 and st.st_mtime >= started_at - 2.0 and (prev is None or prev != (st.st_mtime, st.st_size)):
+            return res
+
+    changed: list[Path] = []
+    for sd in dirs:
+        if not sd.exists():
+            continue
+        for p in sd.glob("*.mp4"):
+            try:
+                res = p.resolve()
+                st = res.stat()
+            except OSError:
+                continue
+            if st.st_size <= 10_000 or st.st_mtime < started_at - 2.0:
+                continue
+            prev = pre_snap.get(res)
+            if prev is None or prev != (st.st_mtime, st.st_size):
+                changed.append(res)
+
+    if not changed:
+        return None
+    changed.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    if draft_stem:
+        stem_low = draft_stem.strip().lower()
+        exact_pat = re.compile(rf"^{re.escape(stem_low)}(?:[ _-]*\(\d+\)|_\d+)?$")
+        matched = [
+            p for p in changed
+            if exact_pat.match(p.stem.strip().lower())
+        ]
+        # Require an exact (or JianYing numeric dedup) stem match and reject ambiguous multi-file matches
+        return matched[0] if len(matched) == 1 else None
+    return changed[0] if len(changed) == 1 else None
 
 
 def cmd_status(_: argparse.Namespace) -> int:
@@ -942,6 +1343,8 @@ def _open_draft_internal(draft_name: str, wait_sec: float = 25.0) -> dict[str, A
         state = launch_and_wait_home(wait_sec=wait_sec)
         pid = state["pid"]
     else:
+        _dismiss_blocking_modals(pid)
+        _close_known_popups(pid)
         state = classify_windows(pid)
         if not state["home_window"] and state["editor_window"]:
             # Return to home via menu
@@ -1370,6 +1773,8 @@ def _seek_timeline(
         click_frame_center(pid, ed_win, {"x": edge_x - 3.0, "y": ruler_y - 6.0, "w": 6.0, "h": 12.0}, delivery_mode="background")
         time.sleep(0.45)
         after = _read_timeline_progress(pid, ed_win, fps=fps)
+        if after["current_sec"] is None:
+            raise UIError(f"Seek to clip {matched_clip!r} ({edge}) could not be verified (currentProgress unavailable).")
         return {
             "ok": True,
             "mode": f"clip_{edge}",
@@ -1411,6 +1816,17 @@ def _seek_timeline(
         px_per_sec = span_px / total_sec
         est_x = click_x + err * px_per_sec
 
+    if got_sec is None:
+        raise UIError(
+            f"Seek to {clamped_sec:.3f}s failed: playhead position (currentProgress) could not be read after {attempts} attempt(s)."
+        )
+    final_err = abs(clamped_sec - got_sec)
+    if final_err > 0.25:
+        raise UIError(
+            f"Seek failed to reach target {clamped_sec:.3f}s: playhead ended at {got_sec:.3f}s "
+            f"(tc={got_tc!r}, error={final_err:.3f}s > 0.25s after {attempts} attempt(s))."
+        )
+
     return {
         "ok": True,
         "mode": "timestamp",
@@ -1419,7 +1835,7 @@ def _seek_timeline(
         "before_tc": prog["current_tc"],
         "after_tc": got_tc,
         "after_sec": got_sec,
-        "error_sec": round(abs(clamped_sec - got_sec), 3) if got_sec is not None else None,
+        "error_sec": round(final_err, 3),
         "total_tc": prog["total_tc"],
         "total_sec": total_sec,
         "attempts": attempts,
@@ -1814,16 +2230,21 @@ def _select_video_clips(
     excluded_clips = [c for c in clips if id(c) not in matched_ids]
     matched_indices = [i for i, c in enumerate(clips) if id(c) in matched_ids]
     same_track_all = len({round(c["frame"]["y"] / 12.0) for c in clips}) == 1
+    non_video_prefixes = ("MTLSTextP:", "MTLSAudioP:", "MTLSEffectP:", "MTLSFilterP:", "MTLSStickerP")
+    has_non_video_tracks = any(
+        (o.get("label") or "").startswith(non_video_prefixes)
+        for o in (st_sel.get("observations") or [])
+    )
     done_labels: list[str] = []
 
-    if len(matched) == len(clips) and len(clips) >= 4:
-        # Strategy 1: select_all via Cmd/Ctrl+A (1 click + 1 hotkey for 50+ clips)
+    if not has_non_video_tracks and len(matched) == len(clips) and len(clips) >= 4:
+        # Strategy 1: select_all via Cmd/Ctrl+A (only safe when timeline has NO text/audio/effect tracks)
         check_focus_guard(stage="multi_select_all", completed=[], remaining=[c["label"] for c in matched])
         _fg_click_clip(clips[0])
         cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"})
         time.sleep(0.35)
-    elif same_track_all and len(clips) >= 6 and len(matched) > len(clips) * 0.55 and len(excluded_clips) + 2 < len(matched):
-        # Strategy 2: invert_deselect (Cmd/Ctrl+A then Cmd/Ctrl+click only the few excluded clips)
+    elif not has_non_video_tracks and same_track_all and len(clips) >= 6 and len(matched) > len(clips) * 0.55 and len(excluded_clips) + 2 < len(matched):
+        # Strategy 2: invert_deselect (only safe when timeline has NO non-video tracks)
         check_focus_guard(stage="multi_select_invert_all", completed=[], remaining=[c["label"] for c in excluded_clips])
         _fg_click_clip(clips[0])
         cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"})
@@ -1870,6 +2291,20 @@ def _select_video_clips(
                     done_labels.append(c["label"])
 
     time.sleep(0.55)
+    # Closed-loop check: verify right video inspector is active after multi-select (catches accidental cross-track selection)
+    if not IS_WIN:
+        st_post_sel = cua_call(
+            "get_window_state",
+            {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False},
+            allow_fail=True,
+        )
+        post_obs = st_post_sel.get("observations") or []
+        video_panels = {"video_screen", "video_audio", "video_speed", "video_animation", "video_adjust"}
+        if post_obs and not any((o.get("label") or "") in video_panels for o in post_obs):
+            raise UIError(
+                f"Multi-selected {len(matched)} clip(s) but right video inspector panel is missing "
+                f"(possible mixed-track selection or blocking modal; aborted safely)."
+            )
     return matched
 
 
@@ -2052,6 +2487,57 @@ def _toggle_right_panel_group_win_ocr(
     }
 
 
+def _resolve_checkbox_click_candidates(
+    png_path: str,
+    bounds: dict[str, float],
+    sx: float,
+    sy: float,
+    group_obs: dict[str, Any],
+    obs_cur: list[dict[str, Any]],
+    *,
+    was_checked: bool | None,
+    cyan_centroid: tuple[float, float] | None,
+) -> tuple[list[tuple[float, float]], float | None]:
+    """Build ordered (x_offset_pt, y_offset_pt) click candidates for a right-inspector checkbox.
+
+    When turning ON an unchecked row, measures the X column of any already-checked cyan checkbox
+    in the same right inspector (e.g. '混合') so clicks land cleanly on the square box rather than
+    drifting onto the text label.
+    """
+    if was_checked is True and cyan_centroid is not None:
+        cx_off = round((cyan_centroid[0] / sx) + bounds["x"] - group_obs["frame"]["x"], 2)
+        cy_off = round((cyan_centroid[1] / sy) + bounds["y"] - (group_obs["frame"]["y"] + group_obs["frame"]["h"] / 2.0), 2)
+        return [(cx_off, cy_off), (14.0, 0.0), (28.0, 0.0)], cx_off
+
+    aligned_x_off: float | None = None
+    right_min_x = bounds["x"] + bounds["width"] - 360
+    target_lbl = group_obs.get("label") or ""
+    for peer in obs_cur:
+        plbl = peer.get("label") or ""
+        pf = peer.get("frame") or {}
+        if not plbl or plbl == target_lbl or not pf:
+            continue
+        if pf.get("x", 0) <= right_min_x or pf.get("h", 0) < 12 or pf.get("h", 0) > 48:
+            continue
+        if not plbl.startswith("automation"):
+            continue
+        p_checked, p_centroid, _ = _inspect_checkbox_in_png(png_path, bounds, sx, sy, pf)
+        if p_checked is True and p_centroid is not None:
+            anchor_abs_x = (p_centroid[0] / sx) + bounds["x"]
+            cand_off = round(anchor_abs_x - group_obs["frame"]["x"], 2)
+            if 4.0 <= cand_off <= 42.0:
+                aligned_x_off = cand_off
+                break
+
+    raw_x: list[float] = []
+    if aligned_x_off is not None:
+        raw_x.append(aligned_x_off)
+    for fallback_x in (14.0, 22.0, 28.0):
+        if all(abs(fallback_x - x) >= 3.5 for x in raw_x):
+            raw_x.append(fallback_x)
+    return [(x, 0.0) for x in raw_x], aligned_x_off
+
+
 def _toggle_right_panel_group(
     *,
     draft_name: str | None,
@@ -2123,6 +2609,7 @@ def _toggle_right_panel_group(
 
     g_low = group_name.lower()
     group_obs = None
+    obs_at_hit: list[dict[str, Any]] = []
     seen_groups: list[str] = []
     for _ in range(10):
         if _FG_ACTIVATED_ONCE:
@@ -2141,6 +2628,7 @@ def _toggle_right_panel_group(
             gy = cand["frame"]["y"] - bounds["y"]
             if 140 <= gy <= 470:
                 group_obs = cand
+                obs_at_hit = obs_cur
                 break
             direction = "down" if gy > 470 else "up"
             cua_call("scroll", {"pid": pid, "window_id": wid, "x": scroll_x, "y": scroll_y, "direction": direction, "amount": 6, "delivery_mode": "background"}, allow_fail=True)
@@ -2178,38 +2666,62 @@ def _toggle_right_panel_group(
         action_taken = "already_off"
 
     verified_checked = was_checked
-    click_x_off = 28.0
+    click_x_off = 14.0
     click_y_off = 0.0
+    aligned_x_off: float | None = None
     if should_click:
-        click_mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
-        if was_checked is True and cyan_centroid is not None:
-            # Click the exact measured cyan checkbox centroid when turning OFF
-            click_x_off = round((cyan_centroid[0] / sx_c) + bounds["x"] - group_obs["frame"]["x"], 2)
-            click_y_off = round((cyan_centroid[1] / sy_c) + bounds["y"] - (group_obs["frame"]["y"] + group_obs["frame"]["h"] / 2.0), 2)
-        else:
-            # Verified center of JianYing 11.9+ right-inspector checkbox (+25..+36pt from AX frame left edge)
-            click_x_off = 28.0
-            click_y_off = 0.0
-        click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=click_x_off, y_offset_pt=click_y_off, delivery_mode=click_mode)
-        time.sleep(0.65)
-        # Post-click readback verification
-        post_shot = os.path.join(tempfile.gettempdir(), f"jy_chk_post_{wid}.png")
-        st_post = cua_call(
-            "get_window_state",
-            {
-                "pid": pid,
-                "window_id": wid,
-                "include_accessibility_tree": False,
-                "include_screenshot": True,
-                "max_image_dimension": 0,
-                "screenshot_out_file": post_shot,
-            },
-            allow_fail=True,
+        click_mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE or ALLOW_FOREGROUND) else "background"
+        candidates, aligned_x_off = _resolve_checkbox_click_candidates(
+            chk_shot,
+            bounds,
+            sx_c,
+            sy_c,
+            group_obs,
+            obs_at_hit,
+            was_checked=was_checked,
+            cyan_centroid=cyan_centroid,
         )
-        if os.path.exists(post_shot):
-            sx_p = (st_post.get("screenshot_width") or bounds["width"]) / bounds["width"]
-            sy_p = (st_post.get("screenshot_height") or bounds["height"]) / bounds["height"]
-            verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, sx_p, sy_p, group_obs["frame"])
+        achieved = False
+        for try_idx, (cand_x_off, cand_y_off) in enumerate(candidates[:3]):
+            click_x_off, click_y_off = cand_x_off, cand_y_off
+            click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=click_x_off, y_offset_pt=click_y_off, delivery_mode=click_mode)
+            time.sleep(0.65)
+            # Post-click readback verification
+            post_shot = os.path.join(tempfile.gettempdir(), f"jy_chk_post_{wid}.png")
+            st_post = cua_call(
+                "get_window_state",
+                {
+                    "pid": pid,
+                    "window_id": wid,
+                    "include_accessibility_tree": False,
+                    "include_screenshot": True,
+                    "max_image_dimension": 0,
+                    "screenshot_out_file": post_shot,
+                },
+                allow_fail=True,
+            )
+            if os.path.exists(post_shot):
+                sx_p = (st_post.get("screenshot_width") or bounds["width"]) / bounds["width"]
+                sy_p = (st_post.get("screenshot_height") or bounds["height"]) / bounds["height"]
+                verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, sx_p, sy_p, group_obs["frame"])
+            if desired_state == "on" and verified_checked is True:
+                achieved = True
+                break
+            if desired_state == "off" and verified_checked is False:
+                achieved = True
+                break
+            if desired_state == "toggle" and (was_checked is None or verified_checked != was_checked):
+                achieved = True
+                break
+            if verified_checked is None:
+                # Could not inspect PNG (e.g. non-RGB screenshot); do not blindly retry and flip state
+                achieved = True
+                break
+        if not achieved and desired_state in ("on", "off"):
+            raise UIError(
+                f"Failed to toggle {group_obs['label']!r} to {desired_state!r}: "
+                f"was_checked={was_checked}, verified_checked={verified_checked}, tried_offsets={candidates[:3]}"
+            )
         action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
 
     selected_option = None
@@ -2244,6 +2756,7 @@ def _toggle_right_panel_group(
         "toggled": group_obs["label"],
         "was_checked": was_checked,
         "verified_checked": verified_checked,
+        "aligned_checkbox_x_offset_pt": aligned_x_off if should_click else None,
         "click_offset_pt": [click_x_off, click_y_off] if should_click else None,
         "desired_state": desired_state,
         "action": action_taken,
@@ -2650,71 +3163,70 @@ def cmd_set_param(args: argparse.Namespace) -> int:
     before_val = None
     after_val = None
     verified = False
+    clean_val = str(args.value).strip()
 
-    if args.verify:
-        # Exact readback via foreground clipboard check (protected by Focus-Guard: never steals focus back if user switches away)
-        saved_clip = _pbpaste()
-        try:
-            ensure_jianying_frontmost(pid, stage="set_param_verify_start", settle=0.3)
-            sentinel = f"__JY_PROBE_{os.getpid()}__"
-            _pbcopy(sentinel)
-            focused_ok = False
-            for offset_x in (22.0, 30.0, 16.0):
-                check_focus_guard(stage="set_param_focus_probe")
-                cx_try = int(round((u_frame["x"] - offset_x - bounds["x"]) * sx))
-                cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx_try, "y": cy, "delivery_mode": "foreground"})
-                time.sleep(0.22)
-                cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "c"], "delivery_mode": "foreground"}, allow_fail=True)
-                time.sleep(0.12)
-                got = _pbpaste().strip()
-                if got != sentinel and _is_numeric_like(got):
-                    before_val = got
-                    cx = cx_try
-                    focused_ok = True
-                    break
-            if not focused_ok:
-                raise UIError(f"SpinBox numeric field did not focus for {matched_label!r} (aborted safely)")
-            check_focus_guard(stage="set_param_type_value")
-            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"}, allow_fail=True)
-            time.sleep(0.06)
-            cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": "foreground"}, allow_fail=True)
-            time.sleep(0.08)
-            cua_call("type_text", {"pid": pid, "window_id": wid, "text": str(args.value).strip(), "delivery_mode": "foreground"})
+    # Safe SpinBox entry: ALWAYS verify text-field focus via clipboard sentinel before writing,
+    # then overwrite via Cmd/Ctrl+A + clipboard Cmd/Ctrl+V + Return (NEVER sends Backspace or raw '-' keystrokes).
+    if not ALLOW_FOREGROUND and not _is_jianying_frontmost():
+        raise UIError(
+            "Refused blind background SpinBox input (risk of unfocused Backspace/hotkey corruption). "
+            "Focus JianyingPro or pass --allow-foreground so safe clipboard focus-probe can run."
+        )
+
+    saved_clip = _pbpaste()
+    try:
+        ensure_jianying_frontmost(pid, stage="set_param_focus_start", settle=0.3)
+        sentinel = f"__JY_PROBE_{os.getpid()}_{int(time.time() * 1000)}__"
+        _pbcopy(sentinel)
+        focused_ok = False
+        for offset_x in (22.0, 30.0, 16.0):
+            check_focus_guard(stage="set_param_focus_probe")
+            cx_try = int(round((u_frame["x"] - offset_x - bounds["x"]) * sx))
+            cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx_try, "y": cy, "delivery_mode": "foreground"})
+            time.sleep(0.22)
+            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "c"], "delivery_mode": "foreground"}, allow_fail=True)
             time.sleep(0.12)
-            cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"})
-            time.sleep(0.35)
+            got = _pbpaste().strip()
+            if got != sentinel and _is_numeric_like(got):
+                before_val = got
+                cx = cx_try
+                focused_ok = True
+                break
+        if not focused_ok:
+            raise UIError(f"SpinBox numeric field did not focus for {matched_label!r} (aborted safely without sending destructive keys)")
+
+        # Focus is 100% confirmed inside the SpinBox: select entire field (incl. negative sign & decimal) and paste exact value
+        check_focus_guard(stage="set_param_paste_value")
+        _pbcopy(clean_val)
+        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"}, allow_fail=True)
+        time.sleep(0.06)
+        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "v"], "delivery_mode": "foreground"})
+        time.sleep(0.10)
+        cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"})
+        time.sleep(0.35)
+
+        if args.verify:
             check_focus_guard(stage="set_param_readback")
             _pbcopy(sentinel)
             cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": "foreground"})
-            time.sleep(0.2)
+            time.sleep(0.18)
+            cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": "foreground"}, allow_fail=True)
+            time.sleep(0.06)
             cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "c"], "delivery_mode": "foreground"}, allow_fail=True)
             time.sleep(0.12)
             rb = _pbpaste().strip()
             after_val = rb if rb != sentinel else None
             cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": "foreground"}, allow_fail=True)
-        finally:
-            _pbcopy(saved_clip)
-        if after_val is not None and _is_numeric_like(after_val) and _is_numeric_like(str(args.value)):
-            def _num(s: str) -> float:
-                return float(s.strip().replace("%", "").replace("°", "").replace("x", "").replace("X", "").replace("dB", "").replace("s", "").strip())
-            verified = abs(_num(after_val) - _num(str(args.value))) <= 0.15
-    else:
-        # Direct SpinBox typing without stealing focus (or under Focus-Guard if already in foreground multi-select)
-        mode = "foreground" if (len(selected) > 1 or _FG_ACTIVATED_ONCE) else "background"
-        if mode == "foreground":
-            check_focus_guard(stage="set_param_direct_input")
-        cua_call("double_click", {"pid": pid, "window_id": wid, "x": cx, "y": cy, "delivery_mode": mode})
-        time.sleep(0.18)
-        cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": [PRIMARY_MOD, "a"], "delivery_mode": mode}, allow_fail=True)
-        time.sleep(0.06)
-        cua_call("press_key", {"pid": pid, "window_id": wid, "key": "backspace", "delivery_mode": mode}, allow_fail=True)
-        time.sleep(0.05)
-        if mode == "foreground":
-            check_focus_guard(stage="set_param_typing")
-        cua_call("type_text", {"pid": pid, "window_id": wid, "text": str(args.value).strip(), "delivery_mode": mode})
-        time.sleep(0.08)
-        cua_call("press_key", {"pid": pid, "window_id": wid, "key": "return", "delivery_mode": mode})
-        time.sleep(0.35)
+            if after_val is not None and _is_numeric_like(after_val) and _is_numeric_like(clean_val):
+                def _num(s: str) -> float:
+                    return float(s.strip().replace("%", "").replace("°", "").replace("x", "").replace("X", "").replace("dB", "").replace("s", "").strip())
+                verified = abs(_num(after_val) - _num(clean_val)) <= 0.15
+            if not verified:
+                raise UIError(
+                    f"SpinBox readback mismatch for {matched_label!r}: requested={clean_val!r}, after={after_val!r} (before={before_val!r})"
+                )
+    finally:
+        _pbcopy(saved_clip)
 
     return _emit(
         {
@@ -2727,9 +3239,9 @@ def cmd_set_param(args: argparse.Namespace) -> int:
             "panel": panel_used,
             "tab": args.tab,
             "target_control": matched_label,
-            "mode": "foreground_verified" if args.verify else ("foreground_batch" if len(selected) > 1 else "background"),
+            "mode": "foreground_paste_verified" if args.verify else "foreground_paste_safe",
             "before": before_val,
-            "requested": str(args.value),
+            "requested": clean_val,
             "after": after_val,
             "verified": verified if args.verify else None,
         }
@@ -2966,6 +3478,99 @@ def _switch_top_tab(pid: int, ed_win: dict[str, Any], tab_label: str) -> None:
     raise UIError(f"Top tab {tab_label!r} not reachable after pagination")
 
 
+def _mac_ocr_preview_header(png_path: str) -> list[str]:
+    """Read-only macOS Vision OCR on the JianYing preview player header strip (e.g. '正在预览 — 音频 不可商用')."""
+    if not IS_MAC or not Path(png_path).exists():
+        return []
+    swift_bin = shutil.which("swift")
+    if not swift_bin:
+        return []
+    swift_code = r'''
+import Foundation
+import Vision
+import AppKit
+
+let path = CommandLine.arguments[1]
+guard let img = NSImage(contentsOfFile: path),
+      let cgFull = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(0) }
+let w = cgFull.width
+let h = cgFull.height
+let cropRect = CGRect(x: Int(Double(w) * 0.25), y: Int(Double(h) * 0.03), width: Int(Double(w) * 0.48), height: max(60, Int(Double(h) * 0.10)))
+guard let cg = cgFull.cropping(to: cropRect) else { exit(0) }
+let req = VNRecognizeTextRequest()
+req.recognitionLanguages = ["zh-Hans", "en-US"]
+req.recognitionLevel = .accurate
+let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+try? handler.perform([req])
+for obs in (req.results ?? []) {
+    if let top = obs.topCandidates(1).first { print(top.string) }
+}
+'''
+    sf = os.path.join(tempfile.gettempdir(), "jy_mac_preview_hdr_ocr.swift")
+    try:
+        if not os.path.exists(sf):
+            Path(sf).write_text(swift_code, encoding="utf-8")
+        proc = subprocess.run([swift_bin, sf, png_path], capture_output=True, text=True, timeout=20)
+        if proc.returncode == 0:
+            return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _detect_preview_commercial_status(pid: int, ed_win: dict[str, Any]) -> dict[str, Any]:
+    """Advisory (non-blocking) check for JianYing preview header '不可商用' / '可商用' badge."""
+    wid = ed_win["window_id"]
+    bounds = ed_win.get("bounds") or {}
+    texts: list[str] = []
+    try:
+        if IS_MAC:
+            shot = os.path.join(tempfile.gettempdir(), f"jy_comm_{wid}.png")
+            cua_call(
+                "get_window_state",
+                {
+                    "pid": pid,
+                    "window_id": wid,
+                    "include_accessibility_tree": False,
+                    "include_screenshot": True,
+                    "max_image_dimension": 0,
+                    "screenshot_out_file": shot,
+                },
+                allow_fail=True,
+            )
+            texts = _mac_ocr_preview_header(shot)
+        elif IS_WIN:
+            st_ocr, ocr_items, _ = _win_ocr_window(pid, wid)
+            sw = float(st_ocr.get("screenshot_width") or bounds.get("width") or 1920)
+            sh = float(st_ocr.get("screenshot_height") or bounds.get("height") or 1080)
+            texts = [
+                it["text"].strip()
+                for it in ocr_items
+                if sw * 0.25 <= it["x"] <= sw * 0.75 and it["y"] <= sh * 0.14 and it["text"].strip()
+            ]
+    except Exception:
+        texts = []
+
+    joined = " ".join(texts)
+    if "不可商用" in joined or "非商用" in joined:
+        return {
+            "commercial_status": "non_commercial",
+            "commercial_evidence": texts[:6],
+            "commercial_warning": "⚠️ 剪映预览栏标注「不可商用」（非阻断提醒）：如用于政务/机构/商业发布，请提醒用户确认保留还是替换为可商用素材。",
+        }
+    if "可商用" in joined:
+        return {
+            "commercial_status": "commercial",
+            "commercial_evidence": texts[:6],
+            "commercial_warning": None,
+        }
+    return {
+        "commercial_status": "unknown",
+        "commercial_evidence": texts[:6],
+        "commercial_warning": None,
+    }
+
+
 def cmd_add_resource(args: argparse.Namespace) -> int:
     pid, ed_win = _require_editor_window(args.draft, wait_sec=args.wait)
     wid = ed_win["window_id"]
@@ -3045,6 +3650,11 @@ def cmd_add_resource(args: argparse.Namespace) -> int:
 
     chosen_label = chosen["label"]
     downloaded = False
+    commercial_info: dict[str, Any] = {
+        "commercial_status": "unknown",
+        "commercial_evidence": [],
+        "commercial_warning": None,
+    }
 
     # 5. Download if needed, then click ImportBtn
     for _ in range(3):
@@ -3052,6 +3662,8 @@ def cmd_add_resource(args: argparse.Namespace) -> int:
         ix0, ix1 = chosen["frame"]["x"], chosen["frame"]["x"] + chosen["frame"]["w"]
         imp = next((o for o in obs if o.get("label") == "ImportBtn" and iy0 - 4 <= o["frame"]["y"] <= iy1 + 4 and ix0 - 4 <= o["frame"]["x"] <= ix1 + 4), None)
         if imp:
+            if commercial_info["commercial_status"] == "unknown":
+                commercial_info = _detect_preview_commercial_status(pid, ed_win)
             click_frame_center(pid, ed_win, imp["frame"], delivery_mode="background")
             time.sleep(1.5)
             break
@@ -3070,9 +3682,11 @@ def cmd_add_resource(args: argparse.Namespace) -> int:
                     if any(o.get("label") == "ImportBtn" and iy0 - 4 <= o["frame"]["y"] <= iy1 + 4 and ix0 - 4 <= o["frame"]["x"] <= ix1 + 4 for o in obs):
                         break
         else:
-            # Click item center directly (reveals ImportBtn or downloads+selects on card grids)
+            # Click item center directly (reveals ImportBtn or downloads+selects on card grids & opens preview header)
             click_frame_center(pid, ed_win, chosen["frame"], delivery_mode="background")
             time.sleep(1.1)
+            if commercial_info["commercial_status"] == "unknown":
+                commercial_info = _detect_preview_commercial_status(pid, ed_win)
             obs, _, chosen_now = _find_resource()
             if chosen_now:
                 chosen = chosen_now
@@ -3100,6 +3714,9 @@ def cmd_add_resource(args: argparse.Namespace) -> int:
             "search": args.search,
             "resource": chosen_label,
             "downloaded": downloaded,
+            "commercial_status": commercial_info["commercial_status"],
+            "commercial_evidence": commercial_info["commercial_evidence"],
+            "commercial_warning": commercial_info["commercial_warning"],
             "seek": seek_info,
             "added_segments": list(dict.fromkeys(added)),
             "timeline_segments": after_segs,
@@ -3166,6 +3783,24 @@ def _export_via_pyjianying_win(args: argparse.Namespace) -> int:
         raise UIError("--backend pyjianying is only available on Windows.")
     if not args.draft:
         raise UIError("--backend pyjianying requires --draft <name>.")
+
+    out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.cwd()
+    out_file = out_dir / f"{args.draft}.mp4"
+
+    if getattr(args, "dry_run", False):
+        return _emit(
+            {
+                "ok": True,
+                "dry_run": True,
+                "backend": "pyjianying",
+                "draft": args.draft,
+                "planned_output": str(out_file),
+                "applied_res": args.res,
+                "applied_fps": args.fps,
+                "triggered_export": False,
+            }
+        )
+
     try:
         from pyJianYingDraft import JianyingController, ExportResolution, ExportFramerate
     except ImportError as exc:
@@ -3185,25 +3820,37 @@ def _export_via_pyjianying_win(args: argparse.Namespace) -> int:
         "50": ExportFramerate.FR_50,
         "60": ExportFramerate.FR_60,
     }
-    out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.cwd()
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / f"{args.draft}.mp4"
+    backup_file = _backup_existing_output(out_file)
     t0 = time.time()
-    ctrl = JianyingController()
-    ctrl.export_draft(
-        args.draft,
-        str(out_file),
-        resolution=res_map.get((args.res or "").lower()),
-        framerate=fps_map.get(str(args.fps or "")),
-        timeout=args.timeout,
-    )
+    try:
+        ctrl = JianyingController()
+        ctrl.export_draft(
+            args.draft,
+            str(out_file),
+            resolution=res_map.get((args.res or "").lower()),
+            framerate=fps_map.get(str(args.fps or "")),
+            timeout=args.timeout,
+        )
+        media_info = _verify_exported_mp4(
+            out_file,
+            started_at=t0,
+            expected_res=args.res,
+            expected_fps=args.fps,
+        )
+    except Exception:
+        _restore_backup_output(backup_file, out_file)
+        raise
+    else:
+        _cleanup_backup_output(backup_file)
+
     elapsed = round(time.time() - t0, 2)
     if args.quit_after:
         stop_jianying()
-    media_info = probe_mp4(out_file) if out_file.exists() else None
     return _emit(
         {
             "ok": True,
+            "dry_run": False,
             "backend": "pyjianying",
             "elapsed_sec": elapsed,
             "applied_res": args.res,
@@ -3292,7 +3939,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     if not ok_btn:
         if IS_WIN:
-            # Windows JianYing 11.9+ Qt6Quick Export dialog: drive via local WinRT OCR + disk MP4 completion check
+            # Windows JianYing 11.9+ Qt6Quick Export dialog: drive via local WinRT OCR + verified run-owned MP4 check
             st_exp, exp_items, _ = _win_ocr_window(pid, exp_win["window_id"])
             sh_e = int(st_exp.get("screenshot_height") or (exp_win.get("bounds") or {}).get("height") or 1438)
             sw_e = int(st_exp.get("screenshot_width") or (exp_win.get("bounds") or {}).get("width") or 1278)
@@ -3301,57 +3948,70 @@ def cmd_export(args: argparse.Namespace) -> int:
             if args.dry_run:
                 if cancel_ocr and not args.keep_open:
                     cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": cancel_ocr["x"] + cancel_ocr["w"] // 2, "y": cancel_ocr["y"] + cancel_ocr["h"] // 2, "delivery_mode": "foreground"}, allow_fail=True)
-                return _emit({"ok": True, "dry_run": True, "backend": "win_ocr", "dialog_title": exp_win.get("title"), "has_export_ok_btn": bool(ok_ocr)})
+                return _emit({"ok": True, "dry_run": True, "backend": "win_ocr", "dialog_title": exp_win.get("title"), "has_export_ok_btn": bool(ok_ocr), "triggered_export": False})
             cx = (ok_ocr["x"] + ok_ocr["w"] // 2) if ok_ocr else int(sw_e * 0.793)
             cy = (ok_ocr["y"] + ok_ocr["h"] // 2) if ok_ocr else int(sh_e * 0.962)
             draft_stem = (args.draft or (exp_win.get("title") or "").replace("导出-", "")).strip()
+            ocr_target = _extract_win_ocr_export_path(exp_items)
             home = Path.home()
             search_dirs = [home / "Videos", home / "Desktop", home / "Documents"]
+            if ocr_target is not None:
+                search_dirs.insert(0, ocr_target.parent)
             if args.output_dir:
                 search_dirs.append(Path(args.output_dir).expanduser())
+            pre_snap = _snapshot_mp4_dirs(search_dirs)
+            backup_ocr = _backup_existing_output(ocr_target)
             t0 = time.time()
-            cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": cx, "y": cy, "delivery_mode": "foreground"})
-            found_mp4: Path | None = None
-            done_ocr = False
-            done_polls = 0
-            close_ocr = None
-            deadline = time.time() + args.timeout
-            while time.time() < deadline:
-                time.sleep(1.5)
-                _, cur_items, _ = _win_ocr_window(pid, exp_win["window_id"])
-                texts = [it["text"] for it in cur_items]
-                for sd in search_dirs:
-                    if sd.exists():
-                        cands = sorted(
-                            [p for p in sd.glob("*.mp4") if p.stat().st_mtime >= t0 - 5.0 and p.stat().st_size > 10_000],
-                            key=lambda p: p.stat().st_mtime,
-                            reverse=True,
-                        )
-                        if draft_stem:
-                            pref = [p for p in cands if draft_stem.lower() in p.name.lower()]
-                            cands = pref or cands
-                        if cands:
-                            found_mp4 = cands[0]
+            try:
+                cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": cx, "y": cy, "delivery_mode": "foreground"})
+                found_mp4: Path | None = None
+                done_ocr = False
+                done_polls = 0
+                close_ocr = None
+                deadline = time.time() + args.timeout
+                while time.time() < deadline:
+                    time.sleep(1.5)
+                    _, cur_items, _ = _win_ocr_window(pid, exp_win["window_id"])
+                    texts = [it["text"] for it in cur_items]
+                    found_mp4 = _find_new_win_export_mp4(
+                        search_dirs,
+                        pre_snap,
+                        started_at=t0,
+                        draft_stem=draft_stem,
+                        ocr_target=ocr_target,
+                    )
+                    if any(k in t for t in texts for k in ("关闭", "已导出", "打开文件夹", "继续编辑")):
+                        done_ocr = True
+                        done_polls += 1
+                        close_ocr = next((it for it in cur_items if it["text"].strip() in ("关闭", "取消") and it["y"] > sh_e * 0.80), None)
+                        if found_mp4 and found_mp4.exists():
+                            s1 = found_mp4.stat().st_size
+                            time.sleep(0.8)
+                            if found_mp4.exists() and found_mp4.stat().st_size == s1:
+                                break
+                        elif done_polls >= 2:
                             break
-                if any(k in t for t in texts for k in ("关闭", "已导出", "打开文件夹", "继续编辑")):
-                    done_ocr = True
-                    done_polls += 1
-                    close_ocr = next((it for it in cur_items if it["text"].strip() in ("关闭", "取消") and it["y"] > sh_e * 0.80), None)
-                    if found_mp4 and found_mp4.exists():
-                        s1 = found_mp4.stat().st_size
-                        time.sleep(0.8)
-                        if found_mp4.stat().st_size == s1:
-                            break
-                    elif done_polls >= 2:
-                        break
-                elif found_mp4 and found_mp4.exists():
-                    s1 = found_mp4.stat().st_size
-                    time.sleep(1.2)
-                    if found_mp4.stat().st_size == s1:
-                        break
-            elapsed = round(time.time() - t0, 2)
-            if not done_ocr and not (found_mp4 and found_mp4.exists()):
-                raise UIError(f"Windows WinRT OCR export did not complete within {args.timeout}s")
+                elapsed = round(time.time() - t0, 2)
+                if not done_ocr:
+                    raise UIError(
+                        f"Windows WinRT OCR export timed out after {args.timeout}s without completion signal (preserving previous output)."
+                    )
+                if not found_mp4 or not found_mp4.exists():
+                    raise UIError(
+                        f"Windows WinRT OCR export could not verify an output MP4 belonging to {draft_stem!r} within {args.timeout}s."
+                    )
+                media_info = _verify_exported_mp4(
+                    found_mp4,
+                    started_at=t0,
+                    expected_res=args.res,
+                    expected_fps=args.fps,
+                )
+            except Exception:
+                _restore_backup_output(backup_ocr, ocr_target)
+                raise
+            else:
+                _cleanup_backup_output(backup_ocr)
+
             final_path = found_mp4
             if final_path and args.output_dir:
                 out_dir = Path(args.output_dir).expanduser().resolve()
@@ -3360,12 +4020,12 @@ def cmd_export(args: argparse.Namespace) -> int:
                 if dest.resolve() != final_path.resolve():
                     shutil.move(str(final_path), str(dest))
                     final_path = dest
+                    media_info["path"] = str(final_path)
             if args.close_after and close_ocr:
                 cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": close_ocr["x"] + close_ocr["w"] // 2, "y": close_ocr["y"] + close_ocr["h"] // 2, "delivery_mode": "foreground"}, allow_fail=True)
                 time.sleep(0.4)
             if args.quit_after:
                 stop_jianying()
-            media_info = probe_mp4(final_path) if (final_path and final_path.exists()) else None
             return _emit(
                 {
                     "ok": True,
@@ -3382,44 +4042,56 @@ def cmd_export(args: argparse.Namespace) -> int:
             )
         raise UIError("ExportOkBtn not found in Export dialog")
 
-    # Remove stale file if overwriting the exact same detected path
-    if detected_out and detected_out.exists():
-        detected_out.unlink()
-
+    # Preserve any existing output file via atomic backup so click failure, timeout, or corrupt output never destroys it
+    backup_out = _backup_existing_output(detected_out)
     t0 = time.time()
-    click_frame_center(pid, exp_win, ok_btn["frame"], delivery_mode="background")
-
     done_close_btn = None
-    deadline = time.time() + args.timeout
-    while time.time() < deadline:
-        time.sleep(1.0)
-        est_now = cua_call(
-            "get_window_state",
-            {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False},
-            allow_fail=True,
-        )
-        els_now = est_now.get("elements") or []
-        close_cand = next((e for e in els_now if e.get("label") == "automationcloseBtn"), None)
-        if close_cand:
-            done_close_btn = close_cand
-            if not detected_out or (detected_out.exists() and detected_out.stat().st_size > 0):
-                break
-        elif detected_out and detected_out.exists() and detected_out.stat().st_size > 1024:
-            s1 = detected_out.stat().st_size
-            time.sleep(1.0)
-            if detected_out.exists() and detected_out.stat().st_size == s1:
-                est_now2 = cua_call(
-                    "get_window_state",
-                    {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False},
-                    allow_fail=True,
-                )
-                done_close_btn = next((e for e in (est_now2.get("elements") or []) if e.get("label") == "automationcloseBtn"), None)
-                if done_close_btn:
-                    break
+    try:
+        click_frame_center(pid, exp_win, ok_btn["frame"], delivery_mode="background")
 
-    elapsed = round(time.time() - t0, 2)
-    if not done_close_btn and (not detected_out or not detected_out.exists()):
-        raise UIError(f"Export did not complete within {args.timeout}s")
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            time.sleep(1.0)
+            est_now = cua_call(
+                "get_window_state",
+                {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False},
+                allow_fail=True,
+            )
+            els_now = est_now.get("elements") or []
+            close_cand = next((e for e in els_now if e.get("label") == "automationcloseBtn"), None)
+            if close_cand:
+                done_close_btn = close_cand
+                if not detected_out or (detected_out.exists() and detected_out.stat().st_size > 0):
+                    break
+            elif detected_out and detected_out.exists() and detected_out.stat().st_size > 1024:
+                s1 = detected_out.stat().st_size
+                time.sleep(1.0)
+                if detected_out.exists() and detected_out.stat().st_size == s1:
+                    est_now2 = cua_call(
+                        "get_window_state",
+                        {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False},
+                        allow_fail=True,
+                    )
+                    done_close_btn = next((e for e in (est_now2.get("elements") or []) if e.get("label") == "automationcloseBtn"), None)
+                    if done_close_btn:
+                        break
+
+        elapsed = round(time.time() - t0, 2)
+        if not done_close_btn:
+            raise UIError(
+                f"Export timed out after {args.timeout}s without completion dialog (preserving any previous output)."
+            )
+        media_info = _verify_exported_mp4(
+            detected_out,
+            started_at=t0,
+            expected_res=args.res,
+            expected_fps=args.fps,
+        )
+    except Exception:
+        _restore_backup_output(backup_out, detected_out)
+        raise
+    else:
+        _cleanup_backup_output(backup_out)
 
     final_path = detected_out
     if final_path and args.output_dir:
@@ -3429,6 +4101,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         if dest.resolve() != final_path.resolve():
             shutil.move(str(final_path), str(dest))
             final_path = dest
+            media_info["path"] = str(final_path)
 
     if args.close_after and done_close_btn:
         wins_live = list_jianying_windows(pid)
@@ -3439,7 +4112,6 @@ def cmd_export(args: argparse.Namespace) -> int:
     if args.quit_after:
         stop_jianying()
 
-    media_info = probe_mp4(final_path) if (final_path and final_path.exists()) else None
     return _emit(
         {
             "ok": True,
@@ -3455,10 +4127,512 @@ def cmd_export(args: argparse.Namespace) -> int:
     )
 
 
+BATCH_ALLOWED_OPS = frozenset({
+    "restart",
+    "open",
+    "zoom-fit",
+    "seek",
+    "stabilize",
+    "toggle-panel",
+    "set-param",
+    "add-resource",
+    "preview-frames",
+    "export",
+    "sleep",
+})
+
+
+def _join_csv_arg(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        parts = [str(x).strip() for x in val if str(x).strip()]
+        return ",".join(parts) if parts else None
+    s = str(val).strip()
+    return s if s else None
+
+
+def _validate_batch_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(spec, dict):
+        raise UIError("Batch spec root must be a JSON object.")
+    raw_ops = spec.get("ops")
+    if not isinstance(raw_ops, list) or not raw_ops:
+        raise UIError("Batch spec must contain a non-empty 'ops' list.")
+
+    normalized: list[dict[str, Any]] = []
+    top_draft = spec.get("draft")
+    if top_draft and str(raw_ops[0].get("op") or "").strip().lower() not in ("open", "restart"):
+        normalized.append({"op": "open", "draft": str(top_draft), "wait": float(spec.get("wait", 25.0)), "_auto": True})
+
+    for idx, item in enumerate(raw_ops):
+        if not isinstance(item, dict):
+            raise UIError(f"ops[{idx}] must be a JSON object.")
+        op = str(item.get("op") or "").strip().lower()
+        if op not in BATCH_ALLOWED_OPS:
+            raise UIError(f"ops[{idx}]: unsupported op {op!r}; allowed: {sorted(BATCH_ALLOWED_OPS)}")
+        if op == "open" and not item.get("draft"):
+            raise UIError(f"ops[{idx}] (open): missing required field 'draft'.")
+        if op == "toggle-panel" and not item.get("group"):
+            raise UIError(f"ops[{idx}] (toggle-panel): missing required field 'group'.")
+        if op == "set-param" and item.get("value") is None:
+            raise UIError(f"ops[{idx}] (set-param): missing required field 'value'.")
+        if op == "add-resource" and not item.get("tab"):
+            raise UIError(f"ops[{idx}] (add-resource): missing required field 'tab'.")
+        if op == "preview-frames" and not (item.get("output") or item.get("out")):
+            raise UIError(f"ops[{idx}] (preview-frames): missing required field 'output' (or 'out').")
+        if op == "sleep":
+            sec = float(item.get("seconds", 0.0))
+            if sec < 0.0 or sec > 30.0:
+                raise UIError(f"ops[{idx}] (sleep): 'seconds' must be in [0, 30], got {sec}.")
+        normalized.append(dict(item, op=op))
+    return normalized
+
+
+def _batch_step_label(idx: int, step: dict[str, Any]) -> str:
+    op = step["op"]
+    detail = (
+        step.get("draft")
+        or step.get("group")
+        or step.get("label")
+        or step.get("name")
+        or step.get("output")
+        or step.get("out")
+        or step.get("to")
+        or step.get("clip")
+        or _join_csv_arg(step.get("clips"))
+        or ""
+    )
+    return f"#{idx}:{op}({detail})" if detail else f"#{idx}:{op}"
+
+
+def _write_checkpoint_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _detect_editor_draft_identity(pid: int | None = None, ed_win: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read-only fingerprint of the draft currently open in JianYing Editor (title bar name + timeline clip signature)."""
+    if pid is None:
+        pid = get_main_pid()
+    if not pid:
+        raise UIError("JianyingPro is not running; cannot verify active draft identity.")
+    if ed_win is None:
+        cur = classify_windows(pid)
+        ed_win = cur.get("editor_window")
+    if not ed_win:
+        raise UIError("JianyingPro Editor window is not open; cannot verify active draft identity.")
+
+    wid = ed_win["window_id"]
+    bounds = ed_win.get("bounds") or {}
+    st = cua_call(
+        "get_window_state",
+        {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False},
+        allow_fail=True,
+    )
+    obs = st.get("observations") or []
+    els = st.get("elements") or []
+    detected_name: str | None = None
+
+    # 1) Direct label match on title bar draft-name element
+    for item in els + obs:
+        lbl = str(item.get("label") or "").strip()
+        val = str(item.get("value") or item.get("title") or "").strip()
+        low = lbl.lower()
+        if any(k in low for k in ("draftname", "draft_name", "projectname", "project_name", "titlebardraft")):
+            cand = val or lbl.split(":", 1)[-1].strip()
+            if cand and cand != "剪映专业版":
+                detected_name = cand
+                break
+        if lbl.startswith(("DraftName:", "EditorDraftTitle:", "TitleBarDraftName:")):
+            cand = lbl.split(":", 1)[1].strip()
+            if cand:
+                detected_name = cand
+                break
+
+    # 2) Fallback: center-top titlebar static text in Editor window
+    if not detected_name and bounds.get("width", 0) > 600:
+        bx = float(bounds.get("x", 0.0))
+        by = float(bounds.get("y", 0.0))
+        bw = float(bounds.get("width", 0.0))
+        for item in obs + els:
+            f = item.get("frame") or {}
+            txt = str(item.get("value") or item.get("title") or "").strip()
+            if not txt or txt in ("剪映专业版", "导出", "菜单", "登录", "开通会员"):
+                continue
+            if txt.startswith(("automation", "root_", "MTLS", "currentProgress", "totalProgress", "video_")):
+                continue
+            if f and (by <= f.get("y", 0) <= by + 56.0) and (bx + bw * 0.25 <= f.get("x", 0) <= bx + bw * 0.75):
+                detected_name = txt
+                break
+
+    # 3) Window title fallback (some builds show "剪映专业版 - <draft>")
+    if not detected_name:
+        wt = str(ed_win.get("title") or "").strip()
+        if " - " in wt:
+            detected_name = wt.split(" - ", 1)[1].strip()
+
+    tl_clips = sorted(
+        {str(o.get("label")) for o in obs if str(o.get("label") or "").startswith("MTLSVideoP:")}
+    )
+    total_tc = None
+    for o in obs:
+        lbl = str(o.get("label") or "")
+        if lbl.startswith("totalProgress|"):
+            total_tc = lbl.split("|", 1)[1].strip()
+            break
+
+    return {
+        "pid": pid,
+        "editor_window_id": wid,
+        "draft_name": detected_name,
+        "timeline_clips": tl_clips,
+        "total_tc": total_tc,
+    }
+
+
+def _verify_batch_resume_draft_identity(
+    expected_draft: str | None,
+    saved_identity: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Fail-closed check that active Editor draft matches checkpoint before executing any resumed write op."""
+    live = _detect_editor_draft_identity()
+    live_name = (live.get("draft_name") or "").strip() or None
+    exp_name = (expected_draft or (saved_identity or {}).get("draft_name") or "").strip() or None
+
+    if exp_name and live_name and live_name != exp_name:
+        raise UIError(
+            f"Batch resume aborted (draft mismatch): checkpoint belongs to draft {exp_name!r}, "
+            f"but JianYing Editor currently has {live_name!r} open. No write operations were sent."
+        )
+
+    saved_clips = list((saved_identity or {}).get("timeline_clips") or [])
+    live_clips = list(live.get("timeline_clips") or [])
+    saved_tc = (saved_identity or {}).get("total_tc")
+    live_tc = live.get("total_tc")
+
+    # Reject any timeline divergence (even when two drafts share some common clips)
+    if saved_clips and live_clips and set(saved_clips) != set(live_clips):
+        raise UIError(
+            f"Batch resume aborted (timeline clip set mismatch for {exp_name or 'checkpoint'}): "
+            f"saved clips {saved_clips[:5]} != active editor clips {live_clips[:5]}. "
+            "No write operations were sent."
+        )
+    if saved_tc and live_tc and saved_tc != live_tc:
+        raise UIError(
+            f"Batch resume aborted (timeline duration mismatch for {exp_name or 'checkpoint'}): "
+            f"saved total_tc={saved_tc!r} != live total_tc={live_tc!r}. "
+            "No write operations were sent."
+        )
+
+    # When editor does not expose draft_name, require strict exact match on BOTH clip set AND total_tc
+    if exp_name and not live_name:
+        if not (saved_clips and live_clips and set(saved_clips) == set(live_clips) and saved_tc and live_tc and saved_tc == live_tc):
+            raise UIError(
+                f"Batch resume aborted: could not strictly verify active Editor is draft {exp_name!r} "
+                f"(live_name=None, saved_clips={len(saved_clips)}, live_clips={len(live_clips)}, "
+                f"saved_tc={saved_tc!r}, live_tc={live_tc!r}). Re-open {exp_name!r} or run without --resume."
+            )
+    return live
+
+
+def _dispatch_batch_step(step: dict[str, Any], default_wait: float = 25.0) -> dict[str, Any]:
+    global _EMIT_SINK
+    op = step["op"]
+    if op == "sleep":
+        sec = float(step.get("seconds", 0.5))
+        if FOCUS_GUARD and _FG_ACTIVATED_ONCE:
+            check_focus_guard(stage="batch_sleep")
+        time.sleep(sec)
+        return {"ok": True, "op": "sleep", "seconds": sec}
+
+    wait = float(step.get("wait", default_wait))
+    sink: list[dict[str, Any]] = []
+    prev_sink = _EMIT_SINK
+    _EMIT_SINK = sink
+    step_rc = 0
+    try:
+        if op == "restart":
+            step_rc = cmd_restart(argparse.Namespace(wait=wait))
+        elif op == "open":
+            step_rc = cmd_open(argparse.Namespace(draft=str(step["draft"]), wait=wait))
+        elif op == "zoom-fit":
+            step_rc = cmd_zoom_fit(argparse.Namespace(draft=step.get("draft"), wait=wait))
+        elif op == "seek":
+            step_rc = cmd_seek(argparse.Namespace(
+                to=str(step["to"]) if step.get("to") is not None else None,
+                clip=step.get("clip"),
+                edge=str(step.get("edge", "start")),
+                offset=float(step.get("offset", 0.0)),
+                fps=float(step.get("fps", 30.0)),
+                draft=step.get("draft"),
+                wait=wait,
+            ))
+        elif op == "stabilize":
+            step_rc = cmd_stabilize(argparse.Namespace(
+                draft=step.get("draft"),
+                clip=step.get("clip"),
+                clips=_join_csv_arg(step.get("clips")),
+                exclude=_join_csv_arg(step.get("exclude")),
+                index=int(step.get("index", 0)),
+                state=str(step.get("state", "on")),
+                level=step.get("level"),
+                wait=wait,
+            ))
+        elif op == "toggle-panel":
+            step_rc = cmd_toggle_panel(argparse.Namespace(
+                group=str(step["group"]),
+                panel=str(step.get("panel", "screen")),
+                clip=step.get("clip"),
+                clips=_join_csv_arg(step.get("clips")),
+                exclude=_join_csv_arg(step.get("exclude")),
+                index=int(step.get("index", 0)),
+                tab=str(step.get("tab", "base")),
+                state=str(step.get("state", "on")),
+                selector=step.get("selector"),
+                option=step.get("option"),
+                draft=step.get("draft"),
+                wait=wait,
+            ))
+        elif op == "set-param":
+            step_rc = cmd_set_param(argparse.Namespace(
+                panel=str(step.get("panel", "screen")),
+                tab=step.get("tab"),
+                label=step.get("label"),
+                slot=int(step.get("slot", 0)),
+                value=str(step["value"]),
+                verify=bool(step.get("verify", True)),
+                clip=step.get("clip"),
+                clips=_join_csv_arg(step.get("clips")),
+                exclude=_join_csv_arg(step.get("exclude")),
+                index=int(step.get("index", 0)),
+                draft=step.get("draft"),
+                wait=wait,
+            ))
+        elif op == "add-resource":
+            step_rc = cmd_add_resource(argparse.Namespace(
+                tab=str(step["tab"]),
+                category=step.get("category"),
+                search=step.get("search"),
+                name=step.get("name"),
+                index=int(step.get("index", 0)),
+                at=str(step["at"]) if step.get("at") is not None else None,
+                at_clip=step.get("at_clip"),
+                edge=str(step.get("edge", "start")),
+                offset=float(step.get("offset", 0.0)),
+                fps=float(step.get("fps", 30.0)),
+                draft=step.get("draft"),
+                wait=wait,
+            ))
+        elif op == "preview-frames":
+            step_rc = cmd_preview_frames(argparse.Namespace(
+                output=str(step.get("output") or step.get("out")),
+                times=_join_csv_arg(step.get("times")),
+                count=int(step.get("count", 8)),
+                duration=float(step.get("duration", 0.0)),
+                fps=float(step.get("fps", 30.0)),
+                cols=int(step.get("cols", 4)),
+                tile_width=int(step.get("tile_width", 480)),
+                settle=float(step.get("settle", 0.35)),
+                full_window=bool(step.get("full_window", False)),
+                crop_x=float(step.get("crop_x", 0.315)),
+                crop_y=float(step.get("crop_y", 0.065)),
+                crop_w=float(step.get("crop_w", 0.415)),
+                crop_h=float(step.get("crop_h", 0.44)),
+                keep_frames_dir=step.get("keep_frames_dir"),
+                no_labels=bool(step.get("no_labels", False)),
+                draft=step.get("draft"),
+                wait=wait,
+            ))
+        elif op == "export":
+            step_rc = cmd_export(argparse.Namespace(
+                draft=step.get("draft"),
+                backend=str(step.get("backend", "auto")),
+                res=step.get("res"),
+                fps=str(step["fps"]) if step.get("fps") is not None else None,
+                output_dir=step.get("output_dir"),
+                dry_run=bool(step.get("dry_run", False)),
+                keep_open=bool(step.get("keep_open", False)),
+                wait=wait,
+                timeout=float(step.get("timeout", 600.0)),
+                close_after=bool(step.get("close_after", False)),
+                quit_after=bool(step.get("quit_after", False)),
+            ))
+        else:
+            raise UIError(f"Unsupported batch op: {op!r}")
+    finally:
+        _EMIT_SINK = prev_sink
+
+    if not sink:
+        raise UIError(f"Batch step {op!r} produced no verifiable result payload (exit={step_rc}).")
+    res = sink[-1]
+    if step_rc != 0 or not isinstance(res, dict) or res.get("ok") is not True:
+        err_msg = (res.get("error") if isinstance(res, dict) else None) or f"Batch step {op!r} failed (exit={step_rc})."
+        raise UIError(str(err_msg))
+    return res
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    ops_path = Path(args.ops).expanduser().resolve()
+    if not ops_path.exists():
+        raise UIError(f"Batch ops file not found: {ops_path}")
+    try:
+        spec = json.loads(ops_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UIError(f"Invalid JSON in batch ops file {ops_path}: {exc}") from exc
+
+    steps = _validate_batch_spec(spec)
+    ops_hash = hashlib.sha256(json.dumps(steps, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    ckpt_path = Path(args.checkpoint).expanduser().resolve() if args.checkpoint else ops_path.with_suffix(".checkpoint.json")
+
+    if args.dry_run:
+        return _emit(
+            {
+                "ok": True,
+                "dry_run": True,
+                "ops_file": str(ops_path),
+                "ops_hash": ops_hash,
+                "checkpoint_file": str(ckpt_path),
+                "step_count": len(steps),
+                "steps": [_batch_step_label(i, s) for i, s in enumerate(steps)],
+            }
+        )
+
+    completed_indices: set[int] = set()
+    step_results: list[dict[str, Any]] = []
+    expected_draft: str | None = str(spec["draft"]).strip() if spec.get("draft") else None
+    draft_identity: dict[str, Any] | None = None
+    resumed_from_ckpt = False
+
+    if args.resume and ckpt_path.exists():
+        ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if ckpt.get("ops_hash") != ops_hash:
+            raise UIError(
+                f"Checkpoint {ckpt_path} ops_hash mismatch ({ckpt.get('ops_hash')} != {ops_hash}); "
+                "re-run without --resume or pass a fresh --checkpoint path."
+            )
+        completed_indices = {int(i) for i in (ckpt.get("completed_indices") or [])}
+        step_results = list(ckpt.get("results") or [])
+        if ckpt.get("expected_draft"):
+            expected_draft = str(ckpt["expected_draft"])
+        if isinstance(ckpt.get("draft_identity"), dict):
+            draft_identity = ckpt["draft_identity"]
+        resumed_from_ckpt = len(completed_indices) > 0
+
+    default_wait = float(spec.get("wait", 25.0))
+    all_labels = [_batch_step_label(i, s) for i, s in enumerate(steps)]
+    failed_steps: list[dict[str, Any]] = []
+    resume_identity_verified = False
+
+    def _save_ckpt(*, paused_at: str | None = None, failed_at: str | None = None) -> None:
+        payload: dict[str, Any] = {
+            "ops_file": str(ops_path),
+            "ops_hash": ops_hash,
+            "expected_draft": expected_draft,
+            "draft_identity": draft_identity,
+            "completed_indices": sorted(completed_indices),
+            "results": step_results,
+            "updated_at": time.time(),
+        }
+        if paused_at:
+            payload["paused_at"] = paused_at
+        if failed_at:
+            payload["failed_at"] = failed_at
+        _write_checkpoint_atomic(ckpt_path, payload)
+
+    for idx, step in enumerate(steps):
+        if idx in completed_indices:
+            continue
+        label = all_labels[idx]
+        done_labels = [all_labels[i] for i in sorted(completed_indices)]
+        rem_labels = [all_labels[i] for i in range(idx, len(steps)) if i not in completed_indices]
+
+        # On --resume, verify active Editor draft identity BEFORE sending any write/mutating op
+        if resumed_from_ckpt and not resume_identity_verified and step["op"] not in ("open", "restart", "sleep"):
+            if expected_draft or draft_identity:
+                _verify_batch_resume_draft_identity(expected_draft, draft_identity)
+            resume_identity_verified = True
+
+        try:
+            res = _dispatch_batch_step(step, default_wait=default_wait)
+            if step["op"] == "open":
+                expected_draft = str(step["draft"]).strip()
+                try:
+                    draft_identity = _detect_editor_draft_identity(
+                        pid=res.get("pid") if isinstance(res, dict) else None,
+                    )
+                    if not draft_identity.get("draft_name"):
+                        draft_identity["draft_name"] = expected_draft
+                except Exception:
+                    draft_identity = {"draft_name": expected_draft, "timeline_clips": [], "total_tc": None}
+                resume_identity_verified = True
+            elif draft_identity is None and step["op"] not in ("restart", "sleep"):
+                try:
+                    draft_identity = _detect_editor_draft_identity()
+                    if not expected_draft and draft_identity.get("draft_name"):
+                        expected_draft = str(draft_identity["draft_name"])
+                except Exception:
+                    pass
+
+            completed_indices.add(idx)
+            entry = {"index": idx, "label": label, "op": step["op"], "ok": True, "result": res}
+            step_results = [r for r in step_results if r.get("index") != idx]
+            step_results.append(entry)
+            _save_ckpt()
+        except FocusYieldedError as exc:
+            _save_ckpt(paused_at=label)
+            raise FocusYieldedError(
+                frontmost=exc.frontmost,
+                stage=f"{label}:{exc.stage}",
+                reason=exc.reason,
+                drift_px=exc.drift_px,
+                completed=done_labels,
+                remaining=rem_labels,
+                checkpoint_file=str(ckpt_path),
+            ) from exc
+        except Exception as exc:
+            err_entry = {"index": idx, "label": label, "op": step["op"], "ok": False, "error": str(exc)}
+            failed_steps.append(err_entry)
+            step_results = [r for r in step_results if r.get("index") != idx]
+            step_results.append(err_entry)
+            _save_ckpt(failed_at=label)
+            if not args.continue_on_error:
+                return _emit(
+                    {
+                        "ok": False,
+                        "ops_file": str(ops_path),
+                        "checkpoint_file": str(ckpt_path),
+                        "expected_draft": expected_draft,
+                        "completed": done_labels,
+                        "failed": err_entry,
+                        "remaining": all_labels[idx + 1 :],
+                        "error": f"Batch stopped at {label}: {exc}",
+                    },
+                    code=1,
+                )
+
+    return _emit(
+        {
+            "ok": len(failed_steps) == 0,
+            "ops_file": str(ops_path),
+            "ops_hash": ops_hash,
+            "checkpoint_file": str(ckpt_path),
+            "expected_draft": expected_draft,
+            "step_count": len(steps),
+            "completed_count": len(completed_indices),
+            "failed_count": len(failed_steps),
+            "results": step_results,
+        },
+        code=0 if not failed_steps else 1,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Zero-token local CLI bridge for JianYing Pro (macOS/Windows) via cua-driver.")
     p.add_argument("--session", help="Reuse a persistent cua-driver session (e.g. jianying-work) without ending it on exit.")
     p.add_argument("--allow-foreground", action="store_true", help="Explicitly authorize bringing JianyingPro to foreground once at start (default: strictly disabled).")
+    p.add_argument("--resume-focus", action="store_true", help="Explicitly clear a cross-process Focus-Guard pause lock after user confirmation.")
     p.add_argument("--no-focus-guard", action="store_true", help="Disable auto-pause when the user switches foreground away from JianyingPro (NOT recommended).")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3603,17 +4777,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--wait", type=float, default=25.0)
     p_sp.set_defaults(func=cmd_set_param)
 
+    p_bt = sub.add_parser("batch", help="Execute a declarative JSON list of UI ops in a single process with atomic checkpoints and Focus-Guard resume.")
+    p_bt.add_argument("--ops", required=True, help="Path to batch JSON file ({\"draft\": \"...\", \"ops\": [...]}).")
+    p_bt.add_argument("--dry-run", action="store_true", help="Validate batch ops JSON and print execution plan without touching JianyingPro.")
+    p_bt.add_argument("--resume", action="store_true", help="Skip steps already recorded in the matching checkpoint file.")
+    p_bt.add_argument("--checkpoint", help="Optional custom checkpoint JSON path (default: <ops>.checkpoint.json).")
+    p_bt.add_argument("--continue-on-error", action="store_true", help="Continue remaining steps if a non-Focus-Guard step fails.")
+    p_bt.set_defaults(func=cmd_batch)
+
     return p
 
 
 def main() -> int:
-    global SESSION, KEEP_SESSION, ALLOW_FOREGROUND, FOCUS_GUARD, _FG_ACTIVATED_ONCE, _LAST_SCRIPT_CURSOR_PX
+    global SESSION, KEEP_SESSION, ALLOW_FOREGROUND, FOCUS_GUARD, FOCUS_RESUME_AUTHORIZED, _FG_ACTIVATED_ONCE, _LAST_SCRIPT_CURSOR_PX
     parser = build_parser()
     args = parser.parse_args()
     ALLOW_FOREGROUND = bool(getattr(args, "allow_foreground", False))
     FOCUS_GUARD = not bool(getattr(args, "no_focus_guard", False))
+    FOCUS_RESUME_AUTHORIZED = bool(getattr(args, "resume_focus", False))
     _FG_ACTIVATED_ONCE = False
     _LAST_SCRIPT_CURSOR_PX = None
+    if FOCUS_RESUME_AUTHORIZED:
+        _clear_focus_pause_lock()
     if getattr(args, "session", None):
         SESSION = args.session
         KEEP_SESSION = True
@@ -3634,6 +4819,8 @@ def main() -> int:
             payload["completed"] = exc.completed
         if exc.remaining:
             payload["remaining"] = exc.remaining
+        if exc.checkpoint_file:
+            payload["checkpoint_file"] = exc.checkpoint_file
         return _emit(payload, code=2)
     except Exception as exc:
         return _emit({"ok": False, "error": str(exc)}, code=1)

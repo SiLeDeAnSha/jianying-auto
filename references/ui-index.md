@@ -14,6 +14,7 @@
 - **搜索框**：左侧区域（`x < 550`）`AXTextField`
 - **资源卡片**：`EffectItemView:<名称>` 或 `OnlineResourceInfoView:<名称>`
 - **行内动作按钮**：`OnlineResourceInfoViewDownloadBtn`（未下载）→ 下载后变为 `ImportBtn`（`+` 添加进时间轴）
+- **预览栏 `不可商用` 自动提醒（非阻断）**：`add-resource` 在点选预览任意在线素材（音乐、音效、贴纸、花字、模板、特效、素材库等）时，会零抢屏读取播放器顶栏 `正在预览 — … 不可商用 ⓘ` 标识并在 JSON 返回 `commercial_status` 与 `commercial_warning`；发现 `不可商用` 时**不拦截**，而是由 Agent 主动提醒用户决定保留或替换为可商用素材。
 
 ## 3. 右侧属性面板（`toggle-panel` 开关 + `set-param` 精准数值输入框）
 
@@ -23,8 +24,8 @@
   - 音频：`base`（基础）、`vc`（换音色）、`effects`（声音效果）
   - 变速：`conventional_shifting`（常规变速）、`curve_shifting`（曲线变速）、`velocity_speed`（变速卡点）
   - 调节：`base`（基础）、`hsl`（HSL）、`curve`（曲线）、`color_wheel`（色轮）、`adjust_mask`（蒙版）
-- **SpinBox 精准输入铁律**：每行带滑块的参数右侧都紧跟 `automationupButton` / `automationdownButton`，数字输入框在 `upButton` 左侧约 `22pt`；**一律必须通过 `set-param` 双击输入框 + 全选键入精确数值 + 回车**，严禁点击 `▲/▼` 步进箭头凑数或拖拽滑块。运行 `inspect-ui --region right` 可直接列出当前面板全部 `spinboxes` 槽位号与同行标签（如 `videoSpeedSpinBox`、`automationrotateSpinBox`、音频 `slot 0=音量 / 1=淡入时长 / 2=淡出时长` 等）。
-- **复选框质心精准点击（默认按 VIP 账号直接放行）**：`stabilize` 与 `toggle-panel` 默认 `--state on`；开启前通过 PNG 青色像素采样判断状态（关闭时点击青色方框**精确像素质心**，开启时点击 `+28pt` 复选框中心，并在点击后二次回读 `verified_checked`）。系统默认账号为剪映 VIP，**禁止检测或拦截会员功能**，仅在用户明确告知无会员时避开付费项。
+- **SpinBox 精准输入铁律（强制焦点探针 + 剪贴板粘贴）**：每行带滑块的参数右侧都紧跟 `automationupButton` / `automationdownButton`，数字输入框在 `upButton` 左侧约 `22pt`；**一律通过 `set-param` 执行**：先用剪贴板哨兵探针验证焦点已真落入数字框（3 次偏移均未聚焦则直接安全中止），确认聚焦后再 `Cmd/Ctrl+A` + 剪贴板 `Cmd/Ctrl+V` + `Return`（**严禁发 `Backspace`、严禁逐字敲 `-` 负号、严禁点 `▲/▼` 步进箭头**），加 `--verify` 时回读偏差 `> 0.15` 直接报错。
+- **复选框同列动态对齐与闭环重试（默认按 VIP 账号直接放行）**：`stabilize` 与 `toggle-panel` 默认 `--state on`；开启未勾选开关时自动扫描同面板已勾选青色方框的精确 X 列对齐（不再依赖单一硬编码偏移），并在点击后回读 `verified_checked`，未达成目标状态时自动沿候选偏移重试，仍失败则显式报错。系统默认账号为剪映 VIP，**禁止检测或拦截会员功能**，仅在用户明确告知无会员时避开付费项。
 - **实测已验证的原生开关组（`toggle-panel --panel <p> --group <g>`）与配套下拉（`--selector`）**：
 
 | 功能 | `--panel` | `--group` 标签 | 配套 `--selector`（如有） |
@@ -52,11 +53,19 @@
 - **时间轴片段与工具栏**：`MTLSVideoP:<视频文件名>`、`MTLSAudioP:<音频名>`、`MTLSTextP:<文案>`、`MTLSEffectP:<特效>`、`MTLSFilterP:<滤镜>`、`MTLSStickerP`、`MTLSTransitionP`；进度：`currentProgress|<TC>`、`totalProgress|<TC>`；缩放：`quicklyAdjustZoomFit`（`Shift+Z` 快捷键优先）、`zoomOut`、`zoomIn`、`adsorb`
 - **精准卡点（`seek` / `add-resource --at` / `--at-clip`）**：先铺平时间轴，再按视频轨跨度与 `totalProgress|` 点击刻度尺，并以 `currentProgress|` 闭环纠偏；也支持直接卡在某片段 `start` / `end` 边缘
 - **编辑顶栏**：`MainWindowTitleBarExportBtn`、`editor.undo`、`editor.redo`
-- **突发弹窗自动清理**：`版本更新`、`数据图表`、VIP/会员/更新/公告类浮窗在进入编辑器操作前自动后台关闭（优先点 `automationcloseBtn`/`automationcancel`/`暂不更新`/`稍后再说`，否则发 `escape`）
+- **突发弹窗与启动模态框自动清理**：`launch_and_wait_home` / `restart` / `open` 自动调用 `_dismiss_blocking_modals` + `_close_known_popups`，自动关闭 `layer > 0` 的启动模态框（如“未找到预设保存路径”弹窗、`AXSheet` 文件选择框 `打开`/`GoToWindow`）以及 `版本更新` / `数据图表` / 公告类浮窗。
 - **导出弹窗（`导出-<草稿名>`）**：`ExportSharpnessInput`（`480P / 720P / 1080P / 2K / 4K / 原始`）、`FrameRateInput`（`24 / 25 / 29.97 / 30 / 50 / 59.94 / 60 / 120`）、`ExportFormatInput`、`ExportbitRateInput`、`ExportEncoderInput`、`ExportOkBtn`、`automationcancel`、完成态 `automationcloseBtn`
 
 ## 5. 高频提效操作范式与 Focus-Guard 约定
 
+- **一次性声明式批处理（2 步以上 UI 操作必用，禁止“跑一步截一图写下一步”）**：
+  - 将整套 UI 动作写成 `ops.json`（支持 `restart / open / zoom-fit / seek / stabilize / toggle-panel / set-param / add-resource / preview-frames / export / sleep`），先 `--dry-run` 校验，再一条命令跑完：
+    ```bash
+    jianying_ui.py --allow-foreground batch --ops ui_ops.json
+    # 若触发 Focus-Guard 暂停，待用户确认后从断点续跑：
+    jianying_ui.py --allow-foreground --resume-focus batch --ops ui_ops.json --resume
+    ```
+  - **严禁写临时 inline Python 直接调 `cua_call("bring_to_front" / "click" / "hotkey")`**。
 - **批量多选一次生效（严禁逐段循环点击）**：
   - 批量防抖：`jianying_ui.py --allow-foreground stabilize --clips "C0019,0537,0538,0539,0540,C0027,C0025,C0028,0542,C0026" --state on`（或 `--clips all --exclude "0092,0093,0094,0095,C0024"`）
   - 批量右侧开关：`jianying_ui.py --allow-foreground toggle-panel --panel audio --group automationdenoiseSwitch --clips "C0024" --state on`
@@ -68,10 +77,10 @@
   - `⌥⌘C / ⌥⌘V`（Win：`Ctrl+Alt+C / V`）：复制片段属性 / 粘贴属性（批量同步调色、缩放、位置等）
   - `Cmd/Ctrl+B`：分割当前片段 · `Cmd/Ctrl+Z`：撤销 · `Cmd/Ctrl+E`：呼出导出弹窗 · `Space`：播放/暂停
   - 全局调色/滤镜优先添加一条「调节片段」覆盖顶部，而不是逐段重复配置。
-- **前台让权哨兵（Focus-Guard，macOS / Windows 默认开启，禁止使用虚拟屏 `hide` 替代方案）**：
-  - 每次前台命令最多仅在起始激活一次剪映；后续每步操作前同时校验：① 前台归属（macOS `lsappinfo` ~16ms；Windows 本地 Win32 ~1ms，SSH Session 0 回退 `z_index`）；② 人工鼠标位移（若实时鼠标相对脚本上次落点偏移 `> 40px`，立即触发 `user_moved_mouse` 让权）。
-  - 一旦用户切离剪映或手动移动鼠标，脚本立刻中止并输出 `{"ok": false, "paused": true, "reason": "user_left_foreground"|"user_moved_mouse", "completed": [...], "remaining": [...]}`（退出码 `2`），**绝不抢回前台或抢鼠标**。
-  - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报 `completed` 与 `remaining` 清单并等待确认后再继续，禁止自动重试抢焦点。
-- **长片批量多选加速**：当目标占总片段 `> 55%`（且 ≥6 段）时自动走 `Cmd/Ctrl+A` 全选后仅反选排除项；连续区间 ≥4 段自动走首段点击 + `Shift+点击` 尾段连选，大幅减少点击次数。
+- **底层硬锁 + 跨进程前台让权哨兵（Focus-Guard，macOS / Windows 默认开启，禁止使用虚拟屏 `hide` 替代方案）**：
+  - Focus-Guard 已下沉至 `cua_call()` 底层：所有前台交互（`click / double_click / right_click / drag / type_text / press_key / hotkey / scroll / set_value`）发出前毫秒级强检前台归属与鼠标偏移（`> 40px`）；`bring_to_front` 在无 `--allow-foreground` 或暂停锁生效时一律拒绝。
+  - **跨进程暂停锁**：一旦触发 `FocusYieldedError`（退出码 `2`），立即原子写入锁文件 `jianying_ui_focus_paused.lock`（TTL 30 分钟）；后续任何新启动进程即使带了 `--allow-foreground`，只要剪映不在前台且未显式传入 `--resume-focus`，都会直接返回 `reason: "focus_paused_lock"`（退出码 `2`），**彻底杜绝跨进程连续抢屏**。
+  - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报 `completed`、`remaining` 和 `checkpoint_file`，等待确认后再带 `--resume-focus`（配合 `batch --resume`）恢复。
+- **多轨安全批量多选**：仅当时间轴**不包含任何非视频轨**（`MTLSTextP / MTLSAudioP / MTLSEffectP / MTLSFilterP / MTLSStickerP`）时才启用 `Cmd/Ctrl+A` 全选/反选捷径；多轨草稿自动走视频轨 `Shift+Click` / `Cmd+Click` 并在选后闭环校验右侧视频属性面板仍处于激活状态。
 - **macOS `cua-driver` 裸像素回退避坑（仅用于未收录控件）**：对剪映 Qt 窗口直接传 `window_id` 像素点击存在约 `3%` 坐标漂移，且默认 `background` 投递无法触发 Qt 复选框和 `Cmd+Click` 多选；必须改用 `scope: "desktop"` + **2× Retina 物理像素坐标**（逻辑坐标 `× 2`）+ `delivery_mode: "foreground"`（严格遵守 Focus-Guard）。
 - **换配乐防双轨残留**：通过剪映 UI 替换在线配乐后，务必核对时间轴与 `draft_content.json` 中仅保留 1 条 `MTLSAudioP` 音轨，避免底部折叠轨残留旧曲叠播。
