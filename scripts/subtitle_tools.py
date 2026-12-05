@@ -351,26 +351,41 @@ def process_subtitles(
         do_split = (mode == "split") or (mode == "auto" and can_split)
 
         if do_split:
-            max_parts = max(2, min(4, int(dur_s // max(0.3, min_seg_dur))))
+            max_parts = max(2, min(4, int(dur_s // max(0.3, min_seg_dur)))) if mode == "auto" else 4
             parts = _split_text_recursive(single_text, max_chars, max_parts=max_parts)
             if strip_trailing_punct:
                 parts = [_strip_trailing_punct(p) for p in parts if p.strip()]
             parts = [p for p in parts if p.strip()]
+            # In auto mode, fall back to shrink if split parts cannot respect min_seg_dur within original window
+            if mode == "auto" and len(parts) > 1 and dur_s < (min_seg_dur * len(parts)):
+                parts = [single_text]
             if len(parts) > 1:
                 split_count += 1
                 weights = [max(1.0, visual_width(p)) for p in parts]
                 w_sum = sum(weights)
-                cursor = start_s
-                end_total = start_s + dur_s
-                for p_i, (p_txt, wt) in enumerate(zip(parts, weights)):
-                    if p_i == len(parts) - 1:
-                        p_dur = max(0.2, round(end_total - cursor, 3))
-                    else:
-                        p_dur = max(0.2, round(dur_s * (wt / w_sum), 3))
+                start_ms = int(round(start_s * 1000))
+                total_ms = max(len(parts), int(round(dur_s * 1000)))
+                # Allocate integer milliseconds so child spans NEVER exceed [start_s, start_s + dur_s]
+                ms_alloc = [max(1, int(round(total_ms * (wt / w_sum)))) for wt in weights]
+                diff_ms = total_ms - sum(ms_alloc)
+                while diff_ms > 0:
+                    j = max(range(len(ms_alloc)), key=lambda k: weights[k])
+                    ms_alloc[j] += 1
+                    diff_ms -= 1
+                while diff_ms < 0:
+                    cands = [k for k in range(len(ms_alloc)) if ms_alloc[k] > 1]
+                    if not cands:
+                        break
+                    j = max(cands, key=lambda k: ms_alloc[k])
+                    ms_alloc[j] -= 1
+                    diff_ms += 1
+
+                cur_ms = start_ms
+                for p_txt, p_ms in zip(parts, ms_alloc):
                     child = dict(seg)
                     child["text"] = p_txt
-                    child["start"] = round(cursor, 3)
-                    child["duration"] = p_dur
+                    child["start"] = round(cur_ms / 1000.0, 3)
+                    child["duration"] = round(p_ms / 1000.0, 3)
                     child.pop("end", None)
                     # If any split part is STILL slightly wider than max_chars, gently shrink font size too
                     p_vw = visual_width(p_txt)
@@ -379,7 +394,7 @@ def process_subtitles(
                         child["size"] = scaled
                         shrunk_count += 1
                     out_segs.append(child)
-                    cursor = round(cursor + p_dur, 3)
+                    cur_ms += p_ms
                 continue
 
         # Shrink fallback (either mode=='shrink' or cue too short to split)

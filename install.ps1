@@ -7,13 +7,20 @@ $SkillName = "jianying-auto"
 $VenvDir = Join-Path $RepoDir ".venv"
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 
+$PyjdPin = "git+https://github.com/GuanYixuan/pyJianYingDraft.git@1e228479dda361e312e85f6037002346cf6dca9a"
+$LockFile = Join-Path $RepoDir "requirements.lock.txt"
+
 Write-Host "==> [1/4] Setting up Python virtual environment (.venv)..."
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
 if ($uvCmd) {
     if (-not (Test-Path $VenvPy)) {
         & uv venv --python 3.12 $VenvDir
     }
-    & uv pip install --python $VenvPy "git+https://github.com/GuanYixuan/pyJianYingDraft.git" uiautomation
+    if (Test-Path $LockFile) {
+        & uv pip install --python $VenvPy -r $LockFile uiautomation
+    } else {
+        & uv pip install --python $VenvPy $PyjdPin uiautomation
+    }
 } else {
     $pyCmd = Get-Command python -ErrorAction SilentlyContinue
     if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
@@ -24,7 +31,11 @@ if ($uvCmd) {
     if (-not (Test-Path $VenvPy)) {
         & $pyCmd.Source -m venv $VenvDir
     }
-    & $VenvPy -m pip install "git+https://github.com/GuanYixuan/pyJianYingDraft.git" uiautomation
+    if (Test-Path $LockFile) {
+        & $VenvPy -m pip install -r $LockFile uiautomation
+    } else {
+        & $VenvPy -m pip install $PyjdPin uiautomation
+    }
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

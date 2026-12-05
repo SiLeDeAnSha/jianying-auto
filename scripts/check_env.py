@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import importlib.metadata
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +24,9 @@ from typing import Any
 
 IS_WIN = sys.platform == "win32"
 
-# Regenerable cache subdirectories inside a JianYing draft folder (NEVER touches draft JSONs or media/)
+# Subdirectories inside a JianYing draft folder that may contain regenerable cache;
+# ASSET_SENSITIVE_SUBDIRS can ALSO hold draft-referenced audio/stickers/resources and
+# are never blindly deleted without inspecting draft references first.
 CACHE_SUBDIR_NAMES = {
     "resources",
     "common_attachment",
@@ -32,6 +36,12 @@ CACHE_SUBDIR_NAMES = {
     "tmp",
     "temp",
     "video_stabilize",
+    "adjust_mask",
+}
+ASSET_SENSITIVE_SUBDIRS = {
+    "resources",
+    "common_attachment",
+    "matting",
     "adjust_mask",
 }
 PROTECTED_NAMES = {
@@ -97,6 +107,182 @@ def _json_state(path: Path) -> str:
         return "encrypted"
 
 
+_DRAFT_PLACEHOLDER_RE = re.compile(r"^##_draftpath_placeholder_[^#]+##[\\/]*")
+
+
+def _extract_strings_from_obj(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        if obj.strip():
+            out.append(obj.strip())
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _extract_strings_from_obj(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _extract_strings_from_obj(v, out)
+
+
+def _collect_draft_referenced_paths(
+    draft_path: Path,
+    *,
+    scope_root: Path | None = None,
+) -> tuple[set[Path], bool]:
+    """Collect resolved file/dir paths under scope_root (or draft_path) referenced by plaintext draft JSONs.
+
+    Returns (referenced_paths, can_inspect_refs). If neither draft_content.json nor draft_info.json
+    is readable plaintext JSON, can_inspect_refs is False so asset-sensitive folders are preserved.
+    """
+    draft_resolved = draft_path.resolve()
+    scope_resolved = (scope_root or draft_path).resolve()
+    json_candidates = [
+        draft_path / "draft_content.json",
+        draft_path / "draft_info.json",
+        draft_path / "draft_meta_info.json",
+    ]
+    tl_root = draft_path / "Timelines"
+    if tl_root.is_dir():
+        for p in tl_root.rglob("*.json"):
+            if p.name in ("draft_content.json", "draft_info.json"):
+                json_candidates.append(p)
+
+    can_inspect_primary = False
+    raw_strings: list[str] = []
+    for jp in json_candidates:
+        if not jp.is_file():
+            continue
+        try:
+            data = json.loads(jp.read_bytes().decode("utf-8"))
+        except Exception:
+            continue
+        if jp.name in ("draft_content.json", "draft_info.json"):
+            can_inspect_primary = True
+        _extract_strings_from_obj(data, raw_strings)
+
+    referenced: set[Path] = set()
+    for raw in raw_strings:
+        cand_strs: list[str] = []
+        if _DRAFT_PLACEHOLDER_RE.match(raw):
+            rel = _DRAFT_PLACEHOLDER_RE.sub("", raw).replace("\\", "/")
+            if rel:
+                cand_strs.append(str(draft_resolved / rel))
+        elif "/" in raw or "\\" in raw:
+            cand_strs.append(raw)
+        for cs in cand_strs:
+            try:
+                p = Path(cs)
+                if not p.is_absolute():
+                    p = draft_resolved / cs.replace("\\", "/")
+                res = p.resolve()
+                if res.is_relative_to(scope_resolved) and res.exists():
+                    referenced.add(res)
+            except Exception:
+                continue
+    return referenced, can_inspect_primary
+
+
+def _is_path_referenced(target: Path, referenced: set[Path]) -> bool:
+    try:
+        res = target.resolve()
+    except OSError:
+        res = target
+    for ref in referenced:
+        if res == ref or res.is_relative_to(ref) or ref.is_relative_to(res):
+            return True
+    return False
+
+
+def _prune_cache_subdir(
+    cdir: Path,
+    referenced: set[Path],
+    *,
+    can_inspect_refs: bool,
+    confirm: bool,
+) -> dict[str, Any]:
+    """Prune unreferenced files inside cdir while preserving draft-referenced assets and reporting delete errors."""
+    is_sensitive = cdir.name.lower() in ASSET_SENSITIVE_SUBDIRS
+    total_b = _dir_size_bytes(cdir)
+    if is_sensitive and not can_inspect_refs:
+        return {
+            "path": str(cdir),
+            "size_mb": round(total_b / (1024 * 1024), 2),
+            "freed_bytes": 0,
+            "action": "skipped_encrypted_draft_refs_unknown",
+            "preserved_referenced_files": [],
+            "failed_deletes": [],
+        }
+
+    to_delete_files: list[tuple[Path, int]] = []
+    preserved_files: list[str] = []
+    for root, _, files in os.walk(cdir):
+        for fn in files:
+            fp = Path(root) / fn
+            if _is_path_referenced(fp, referenced):
+                preserved_files.append(str(fp))
+            else:
+                try:
+                    sz = fp.stat().st_size
+                except OSError:
+                    sz = 0
+                to_delete_files.append((fp, sz))
+
+    if not to_delete_files and preserved_files:
+        return {
+            "path": str(cdir),
+            "size_mb": round(total_b / (1024 * 1024), 2),
+            "freed_bytes": 0,
+            "action": "preserved_all_referenced",
+            "preserved_referenced_files": sorted(preserved_files),
+            "failed_deletes": [],
+        }
+
+    if not confirm:
+        would_free = sum(sz for _, sz in to_delete_files)
+        return {
+            "path": str(cdir),
+            "size_mb": round(would_free / (1024 * 1024), 2),
+            "freed_bytes": 0,
+            "action": "dry_run_would_prune_unreferenced" if preserved_files else "dry_run_would_delete",
+            "preserved_referenced_files": sorted(preserved_files),
+            "failed_deletes": [],
+        }
+
+    freed = 0
+    failed_deletes: list[dict[str, str]] = []
+    for fp, sz in to_delete_files:
+        try:
+            fp.unlink()
+            freed += sz
+        except OSError as exc:
+            failed_deletes.append({"path": str(fp), "error": str(exc)})
+
+    # Remove empty subdirectories bottom-up (never remove cdir if preserved files or failed deletes remain)
+    for root, dirs, files in os.walk(cdir, topdown=False):
+        rpath = Path(root)
+        if _is_path_referenced(rpath, referenced):
+            continue
+        try:
+            if not any(rpath.iterdir()):
+                rpath.rmdir()
+        except OSError as exc:
+            failed_deletes.append({"path": str(rpath), "error": str(exc)})
+
+    if failed_deletes:
+        action = "partial_delete_with_errors" if freed > 0 else "delete_failed"
+    elif preserved_files:
+        action = "pruned_unreferenced_only"
+    else:
+        action = "deleted"
+
+    return {
+        "path": str(cdir),
+        "size_mb": round(freed / (1024 * 1024), 2),
+        "freed_bytes": freed,
+        "action": action,
+        "preserved_referenced_files": sorted(preserved_files),
+        "failed_deletes": failed_deletes,
+    }
+
+
 def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm: bool = False) -> dict[str, Any]:
     if not draft_dir.is_dir():
         return {"ok": False, "error": f"Draft root does not exist: {draft_dir}"}
@@ -105,11 +291,20 @@ def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm:
     total_bytes = 0
     total_cache_bytes = 0
     pruned_items: list[dict[str, Any]] = []
+    all_failed_deletes: list[dict[str, str]] = []
     freed_bytes = 0
 
-    for child in sorted(draft_dir.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
+    # Pre-scan ALL drafts under draft_dir so pruning one draft NEVER deletes files referenced by sibling drafts
+    all_children = [c for c in sorted(draft_dir.iterdir()) if c.is_dir() and not c.name.startswith(".")]
+    global_referenced: set[Path] = set()
+    draft_can_inspect: dict[str, bool] = {}
+    if prune_target:
+        for other in all_children:
+            refs, can_inspect = _collect_draft_referenced_paths(other, scope_root=draft_dir)
+            global_referenced.update(refs)
+            draft_can_inspect[other.name] = can_inspect
+
+    for child in all_children:
         size_b = _dir_size_bytes(child)
         cache_dirs: list[tuple[Path, int]] = []
         for sub in child.iterdir():
@@ -122,19 +317,17 @@ def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm:
         total_cache_bytes += cache_b
 
         if prune_target and (prune_target.lower() == "all" or prune_target.lower() in child.name.lower()):
-            for cdir, cb in cache_dirs:
-                action = "deleted" if confirm else "dry_run_would_delete"
-                if confirm:
-                    shutil.rmtree(cdir, ignore_errors=True)
-                    freed_bytes += cb
-                pruned_items.append(
-                    {
-                        "draft": child.name,
-                        "path": str(cdir),
-                        "size_mb": round(cb / (1024 * 1024), 2),
-                        "action": action,
-                    }
+            can_inspect_refs = draft_can_inspect.get(child.name, False)
+            for cdir, _cb in cache_dirs:
+                res = _prune_cache_subdir(
+                    cdir,
+                    global_referenced,
+                    can_inspect_refs=can_inspect_refs,
+                    confirm=confirm,
                 )
+                freed_bytes += int(res["freed_bytes"])
+                all_failed_deletes.extend(res["failed_deletes"])
+                pruned_items.append({"draft": child.name, **{k: v for k, v in res.items() if k != "freed_bytes"}})
 
         mtime = datetime.fromtimestamp(child.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
         entries.append(
@@ -151,7 +344,7 @@ def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm:
 
     entries.sort(key=lambda e: -e["total_mb"])
     return {
-        "ok": True,
+        "ok": len(all_failed_deletes) == 0,
         "draft_root": str(draft_dir),
         "draft_count": len(entries),
         "total_gb": round(total_bytes / (1024 ** 3), 3),
@@ -160,6 +353,7 @@ def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm:
         "prune_target": prune_target,
         "prune_confirmed": bool(confirm),
         "pruned_items": pruned_items,
+        "failed_deletes": all_failed_deletes,
         "freed_mb": round(freed_bytes / (1024 * 1024), 2),
     }
 
@@ -288,9 +482,19 @@ def main() -> int:
         if cand.exists():
             cua_bin = str(cand)
 
+    script_path = Path(__file__).resolve()
+    skill_dir = script_path.parent.parent
+    try:
+        pyjd_ver = importlib.metadata.version("pyJianYingDraft")
+    except Exception:
+        pyjd_ver = "unknown"
+
     info: dict[str, Any] = {
         "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "loaded_script": str(script_path),
+        "skill_dir": str(skill_dir),
         "python": f"{sys.executable} ({sys.version.split()[0]})",
+        "pyJianYingDraft_version": pyjd_ver,
         "pyJianYingDraft": f"{draft.__file__} (ISWIN={draft.ISWIN})",
         "pymediainfo_can_parse": MediaInfo.can_parse(),
         "ffmpeg": shutil.which("ffmpeg"),
@@ -309,8 +513,10 @@ def main() -> int:
         return 0
 
     print(f"Platform: {info['platform']}")
+    print(f"Skill dir: {info['skill_dir']}")
+    print(f"Loaded script: {info['loaded_script']}")
     print(f"Python: {info['python']}")
-    print(f"pyJianYingDraft: {info['pyJianYingDraft']}")
+    print(f"pyJianYingDraft: v{info['pyJianYingDraft_version']} -> {info['pyJianYingDraft']}")
     print(f"pymediainfo can_parse: {info['pymediainfo_can_parse']}")
     print(f"ffmpeg: {info['ffmpeg']}")
     print(f"ffprobe: {info['ffprobe']}")

@@ -22,6 +22,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 IS_WIN = sys.platform == "win32"
@@ -153,6 +155,57 @@ def _check_track_overlaps(tracks: list[dict[str, Any]]) -> list[str]:
     return issues
 
 
+def _collect_known_material_ids(data: dict[str, Any]) -> set[str]:
+    known: set[str] = set()
+    materials = data.get("materials") or {}
+    if not isinstance(materials, dict):
+        return known
+    for bucket_val in materials.values():
+        if isinstance(bucket_val, list):
+            for item in bucket_val:
+                if isinstance(item, dict) and item.get("id"):
+                    known.add(str(item["id"]))
+    return known
+
+
+def _check_segments_integrity(data: dict[str, Any]) -> list[str]:
+    """Validate segment timeranges (no negative start, no <=0 duration) and material_id references."""
+    errs: list[str] = []
+    tracks = data.get("tracks") or []
+    known_ids = _collect_known_material_ids(data)
+    for t_idx, trk in enumerate(tracks):
+        t_type = trk.get("type", "unknown")
+        for s_idx, seg in enumerate(trk.get("segments") or []):
+            loc = f"track[{t_idx}]({t_type}).segment[{s_idx}]"
+            tr = seg.get("target_timerange")
+            if not isinstance(tr, dict):
+                errs.append(f"{loc}: missing target_timerange.")
+            else:
+                st = int(tr.get("start") or 0)
+                dur = int(tr.get("duration") or 0)
+                if st < 0:
+                    errs.append(f"{loc}: negative target_timerange.start ({st}us).")
+                if dur <= 0:
+                    errs.append(f"{loc}: non-positive target_timerange.duration ({dur}us).")
+
+            sr = seg.get("source_timerange")
+            if sr is not None:
+                if not isinstance(sr, dict):
+                    errs.append(f"{loc}: invalid source_timerange.")
+                else:
+                    s_st = int(sr.get("start") or 0)
+                    s_dur = int(sr.get("duration") or 0)
+                    if s_st < 0:
+                        errs.append(f"{loc}: negative source_timerange.start ({s_st}us).")
+                    if s_dur <= 0:
+                        errs.append(f"{loc}: non-positive source_timerange.duration ({s_dur}us).")
+
+            mid = seg.get("material_id")
+            if not mid or str(mid) not in known_ids:
+                errs.append(f"{loc}: dangling material_id {mid!r} (not found in materials).")
+    return errs
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     draft_dir = _resolve_draft_dir(args.draft, Path(args.root).expanduser())
     info_path = draft_dir / "draft_info.json"
@@ -174,6 +227,12 @@ def cmd_validate(args: argparse.Namespace) -> int:
             errors.append("draft_info.json is missing (run sync-info for macOS JianyingPro).")
     elif not ok_info:
         warnings.append(f"draft_info.json is {state_info} (encrypted by JianyingPro); falling back to draft_content.json.")
+
+    if ok_info and ok_content:
+        if json.dumps(info_data, sort_keys=True, ensure_ascii=False) != json.dumps(content_data, sort_keys=True, ensure_ascii=False):
+            errors.append(
+                "draft_info.json and draft_content.json are both plaintext JSON but differ in content (run sync-info to reconcile)."
+            )
 
     data = info_data if ok_info else content_data
     if not isinstance(data, dict):
@@ -205,6 +264,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
         warnings.append(f"{len(relative_media)} non-absolute media path(s): " + "; ".join(relative_media[:5]))
     if missing_media:
         errors.append(f"{len(missing_media)} missing media file(s): " + "; ".join(missing_media[:5]))
+
+    for seg_err in _check_segments_integrity(data):
+        errors.append(seg_err)
 
     overlaps = _check_track_overlaps(tracks)
     for ov in overlaps:
@@ -418,6 +480,41 @@ def _rewrite_meta_info_paths(meta_path: Path, mapper) -> int:
     return changed_count
 
 
+def _validate_distinct_non_nested_dirs(src: Path, dst: Path, *, action: str) -> None:
+    """Reject identical or mutually nested source/destination directories (resolving symlinks)."""
+    s_res = src.expanduser().resolve()
+    d_res = dst.expanduser().resolve()
+    if s_res == d_res:
+        raise ValueError(f"{action}: source and destination resolve to the same directory: {s_res}")
+    if d_res.is_relative_to(s_res):
+        raise ValueError(f"{action}: destination ({d_res}) cannot be nested inside source ({s_res}).")
+    if s_res.is_relative_to(d_res):
+        raise ValueError(f"{action}: source ({s_res}) cannot be nested inside destination ({d_res}).")
+
+
+def _atomic_replace_dir(staged_dir: Path, target_dir: Path, *, allow_overwrite: bool) -> None:
+    """Atomically publish staged_dir to target_dir, restoring the previous target if replacement fails."""
+    if target_dir.exists() and not allow_overwrite:
+        raise FileExistsError(f"Target directory already exists: {target_dir} (pass --force to overwrite).")
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    backup_dir: Path | None = None
+    if target_dir.exists():
+        backup_dir = target_dir.parent / f".tmp_bak_{os.getpid()}_{int(time.time() * 1000)}_{target_dir.name}"
+        os.replace(target_dir, backup_dir)
+    try:
+        os.replace(staged_dir, target_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            try:
+                os.replace(backup_dir, target_dir)
+            except OSError:
+                pass
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def cmd_remap_paths(args: argparse.Namespace) -> int:
     src_dir = _resolve_draft_dir(args.draft, Path(args.root).expanduser())
     if not args.map:
@@ -434,15 +531,29 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
     # Longest source prefix first for deterministic nested mapping
     rules.sort(key=lambda kv: len(kv[0]), reverse=True)
 
+    stage_parent: Path | None = None
+    final_dst: Path
     if args.output:
-        dst_dir = Path(args.output).expanduser().resolve()
-        if dst_dir.exists() and not args.force:
-            print(f"ERROR: output draft directory already exists: {dst_dir} (pass --force to overwrite).", file=sys.stderr)
+        final_dst = Path(args.output).expanduser().resolve()
+        try:
+            _validate_distinct_non_nested_dirs(src_dir, final_dst, action="remap-paths")
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        if dst_dir.exists():
-            shutil.rmtree(dst_dir)
-        shutil.copytree(src_dir, dst_dir)
+        if final_dst.exists() and not args.force:
+            print(f"ERROR: output draft directory already exists: {final_dst} (pass --force to overwrite).", file=sys.stderr)
+            return 1
+        final_dst.parent.mkdir(parents=True, exist_ok=True)
+        stage_parent = Path(tempfile.mkdtemp(prefix=f".tmp_remap_{os.getpid()}_", dir=str(final_dst.parent)))
+        dst_dir = stage_parent / final_dst.name
+        try:
+            shutil.copytree(src_dir, dst_dir)
+        except Exception as exc:
+            shutil.rmtree(stage_parent, ignore_errors=True)
+            print(f"ERROR: failed to copy draft into staging directory: {exc}", file=sys.stderr)
+            return 1
     elif args.in_place:
+        final_dst = src_dir
         dst_dir = src_dir
     else:
         print("ERROR: specify either --output <new_draft_dir> (recommended) or --in-place.", file=sys.stderr)
@@ -454,48 +565,73 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
     updated_files: list[str] = []
     all_remapped: list[dict[str, str]] = []
     all_unmapped: set[str] = set()
-
-    for fname in ("draft_content.json", "draft_info.json"):
-        fp = dst_dir / fname
-        if not fp.exists():
-            continue
-        ok, data, state = _is_plaintext_json(fp)
-        if not ok or not isinstance(data, dict):
-            if fname == "draft_info.json" and (dst_dir / "draft_content.json").exists():
-                continue
-            print(f"ERROR: {fp} is {state} (cannot remap encrypted JSON).", file=sys.stderr)
-            return 2
-        if args.in_place and not args.no_backup:
-            shutil.copy2(fp, fp.with_suffix(".json.bak"))
-        res = _rewrite_draft_json_paths(data, mapper)
-        fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        updated_files.append(fname)
-        all_remapped.extend(res["remapped"])
-        all_unmapped.update(res["unmapped"])
-
-    if not updated_files:
-        print(f"ERROR: no plaintext draft_content.json / draft_info.json found in {dst_dir}.", file=sys.stderr)
-        return 1
-
-    # Sync draft_content -> draft_info if draft_info was missing or encrypted-stale
-    c_path = dst_dir / "draft_content.json"
-    i_path = dst_dir / "draft_info.json"
-    if c_path.exists() and "draft_info.json" not in updated_files and (not i_path.exists() or args.force):
-        shutil.copy2(c_path, i_path)
-        updated_files.append("draft_info.json(synced)")
-
-    meta_hits = _rewrite_meta_info_paths(dst_dir / "draft_meta_info.json", mapper)
-
     missing_on_host: list[str] = []
-    if args.check_exists:
-        for item in all_remapped:
-            if not Path(item["to"]).exists():
-                missing_on_host.append(item["to"])
+    meta_hits = 0
+
+    try:
+        # Prepare all rewritten JSON payloads in memory first so --in-place NEVER mutates disk if --check-exists fails
+        pending_writes: list[tuple[Path, str]] = []
+        content_rewritten_text: str | None = None
+        for fname in ("draft_content.json", "draft_info.json"):
+            fp = dst_dir / fname
+            if not fp.exists():
+                continue
+            ok, data, state = _is_plaintext_json(fp)
+            if not ok or not isinstance(data, dict):
+                if fname == "draft_info.json" and (dst_dir / "draft_content.json").exists():
+                    continue
+                print(f"ERROR: {fp} is {state} (cannot remap encrypted JSON).", file=sys.stderr)
+                return 2
+            res = _rewrite_draft_json_paths(data, mapper)
+            serialized = json.dumps(data, ensure_ascii=False)
+            pending_writes.append((fp, serialized))
+            if fname == "draft_content.json":
+                content_rewritten_text = serialized
+            updated_files.append(fname)
+            all_remapped.extend(res["remapped"])
+            all_unmapped.update(res["unmapped"])
+
+        if not updated_files:
+            print(f"ERROR: no plaintext draft_content.json / draft_info.json found in {final_dst}.", file=sys.stderr)
+            return 1
+
+        if args.check_exists:
+            for item in all_remapped:
+                if not Path(item["to"]).exists():
+                    missing_on_host.append(item["to"])
+
+        if args.check_exists and missing_on_host:
+            # Abort cleanly BEFORE touching any target file (protects both --in-place and --output --force)
+            updated_files = []
+        else:
+            for fp, serialized in pending_writes:
+                if args.in_place and not args.no_backup and fp.exists():
+                    shutil.copy2(fp, fp.with_suffix(".json.bak"))
+                tmp_fp = fp.with_suffix(f".json.tmp.{os.getpid()}")
+                tmp_fp.write_text(serialized, encoding="utf-8")
+                os.replace(tmp_fp, fp)
+
+            # Sync draft_content -> draft_info if draft_info was missing or encrypted-stale
+            c_path = dst_dir / "draft_content.json"
+            i_path = dst_dir / "draft_info.json"
+            if content_rewritten_text is not None and "draft_info.json" not in updated_files and (not i_path.exists() or args.force):
+                tmp_i = i_path.with_suffix(f".json.tmp.{os.getpid()}")
+                tmp_i.write_text(content_rewritten_text, encoding="utf-8")
+                os.replace(tmp_i, i_path)
+                updated_files.append("draft_info.json(synced)")
+
+            meta_hits = _rewrite_meta_info_paths(dst_dir / "draft_meta_info.json", mapper)
+
+            if stage_parent is not None:
+                _atomic_replace_dir(dst_dir, final_dst, allow_overwrite=args.force)
+    finally:
+        if stage_parent is not None and stage_parent.exists():
+            shutil.rmtree(stage_parent, ignore_errors=True)
 
     payload = {
         "ok": len(missing_on_host) == 0,
         "source_draft": str(src_dir),
-        "target_draft": str(dst_dir),
+        "target_draft": str(final_dst),
         "target_os": args.target_os,
         "updated_files": updated_files,
         "meta_paths_updated": meta_hits,
@@ -508,7 +644,7 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(f"OK: remapped {len(all_remapped)} path reference(s) -> {dst_dir}")
+        print(f"OK: remapped {len(all_remapped)} path reference(s) -> {final_dst}")
         print(f"  Updated files: {', '.join(updated_files)} (meta_info hits: {meta_hits})")
         if all_unmapped:
             print(f"  WARN: {len(all_unmapped)} path(s) did not match any --map prefix.")
@@ -520,13 +656,17 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
 def cmd_pack_draft(args: argparse.Namespace) -> int:
     src_dir = _resolve_draft_dir(args.draft, Path(args.root).expanduser())
     out_dir = Path(args.output).expanduser().resolve()
-    if out_dir.exists():
-        if not args.force:
-            print(f"ERROR: output bundle already exists: {out_dir} (pass --force to overwrite).", file=sys.stderr)
-            return 1
-        shutil.rmtree(out_dir)
+    try:
+        _validate_distinct_non_nested_dirs(src_dir, out_dir, action="pack-draft")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
-    # Read primary plaintext JSON
+    if out_dir.exists() and not args.force:
+        print(f"ERROR: output bundle already exists: {out_dir} (pass --force to overwrite).", file=sys.stderr)
+        return 1
+
+    # Read primary plaintext JSON BEFORE staging or touching target
     ok_c, data_c, state_c = _is_plaintext_json(src_dir / "draft_content.json")
     ok_i, data_i, state_i = _is_plaintext_json(src_dir / "draft_info.json")
     base_data = data_c if ok_c else data_i
@@ -538,112 +678,168 @@ def cmd_pack_draft(args: argparse.Namespace) -> int:
         )
         return 2
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Copy draft metadata/config files (excluding huge caches/tmp)
-    skip_dirs = {"Timelines", "Resources", "common_attachment", "matting"} if args.slim else set()
-    for child in src_dir.iterdir():
-        if child.name.startswith(".") or child.name in skip_dirs:
-            continue
-        dst_child = out_dir / child.name
-        if child.is_dir():
-            shutil.copytree(child, dst_child)
-        else:
-            shutil.copy2(child, dst_child)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_parent = Path(tempfile.mkdtemp(prefix=f".tmp_pack_{os.getpid()}_", dir=str(out_dir.parent)))
+    stage_dir = stage_parent / out_dir.name
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        # Copy draft metadata/config files (excluding huge caches/tmp)
+        skip_dirs = {"Timelines", "Resources", "common_attachment", "matting"} if args.slim else set()
+        for child in src_dir.iterdir():
+            if child.name.startswith(".") or child.name in skip_dirs:
+                continue
+            dst_child = stage_dir / child.name
+            if child.is_dir():
+                shutil.copytree(child, dst_child)
+            else:
+                shutil.copy2(child, dst_child)
 
-    media_dir = out_dir / "media"
-    media_dir.mkdir(parents=True, exist_ok=True)
+        media_dir = stage_dir / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
 
-    target_root = args.target_root.strip() if args.target_root else str(out_dir)
-    eff_os = args.target_os
-    if eff_os == "auto":
-        eff_os = "windows" if _looks_windows_path(target_root) else "posix"
-    sep = "\\" if eff_os == "windows" else "/"
-    target_media_root = f"{_format_target_path(target_root, eff_os).rstrip('\\/')}{sep}media"
+        target_root = args.target_root.strip() if args.target_root else str(out_dir)
+        eff_os = args.target_os
+        if eff_os == "auto":
+            eff_os = "windows" if _looks_windows_path(target_root) else "posix"
+        sep = "\\" if eff_os == "windows" else "/"
+        target_media_root = f"{_format_target_path(target_root, eff_os).rstrip('\\/')}{sep}media"
 
-    # Deduplicate all referenced media files and copy/hardlink into bundle/media/
-    unique_paths = sorted({p for _, p in _collect_media_paths(base_data)})
-    path_map: dict[str, str] = {}
-    used_names: set[str] = set()
-    copied_bytes = 0
-    missing_sources: list[str] = []
-    manifest_media: list[dict[str, Any]] = []
+        # Enumerate ALL draft JSONs in the bundle (top-level + Timelines/** when not --slim)
+        bundle_draft_jsons: list[Path] = []
+        for fname in ("draft_content.json", "draft_info.json"):
+            fp = stage_dir / fname
+            if fp.exists():
+                bundle_draft_jsons.append(fp)
+        tl_dir = stage_dir / "Timelines"
+        if tl_dir.is_dir():
+            for fp in sorted(tl_dir.rglob("*.json")):
+                if fp.name in ("draft_content.json", "draft_info.json"):
+                    bundle_draft_jsons.append(fp)
 
-    for old_p in unique_paths:
-        src_file = Path(old_p)
-        if not src_file.exists():
-            missing_sources.append(old_p)
-            continue
-        base_name = src_file.name
-        if base_name in used_names:
-            short_h = hashlib.md5(old_p.encode("utf-8")).hexdigest()[:6]
-            base_name = f"{src_file.stem}_{short_h}{src_file.suffix}"
-        used_names.add(base_name)
+        # Deduplicate all referenced media files across primary draft AND Timelines/** JSONs
+        all_source_paths: set[str] = {p for _, p in _collect_media_paths(base_data)}
+        for fp in bundle_draft_jsons:
+            ok_j, data_j, _ = _is_plaintext_json(fp)
+            if ok_j and isinstance(data_j, dict):
+                for _, p in _collect_media_paths(data_j):
+                    all_source_paths.add(p)
+        unique_paths = sorted(all_source_paths)
+        path_map: dict[str, str] = {}
+        used_names: set[str] = set()
+        copied_bytes = 0
+        missing_sources: list[str] = []
+        manifest_media: list[dict[str, Any]] = []
 
-        local_dst = media_dir / base_name
-        if args.mode == "copy":
-            shutil.copy2(src_file, local_dst)
-        elif args.mode == "hardlink":
-            try:
-                os.link(src_file, local_dst)
-            except OSError:
+        for old_p in unique_paths:
+            src_file = Path(old_p)
+            if not src_file.exists():
+                missing_sources.append(old_p)
+                continue
+            base_name = src_file.name
+            if base_name in used_names:
+                short_h = hashlib.md5(old_p.encode("utf-8")).hexdigest()[:6]
+                base_name = f"{src_file.stem}_{short_h}{src_file.suffix}"
+            used_names.add(base_name)
+
+            local_dst = media_dir / base_name
+            if args.mode == "copy":
                 shutil.copy2(src_file, local_dst)
-        # manifest-only skips copying bytes
+            elif args.mode == "hardlink":
+                try:
+                    os.link(src_file, local_dst)
+                except OSError:
+                    shutil.copy2(src_file, local_dst)
+            # manifest-only skips copying bytes
 
-        fsize = src_file.stat().st_size
-        copied_bytes += fsize
-        mapped_target = _format_target_path(f"{target_media_root}{sep}{base_name}", eff_os)
-        path_map[old_p] = mapped_target
-        manifest_media.append(
-            {
-                "source": old_p,
-                "bundle_rel": f"media/{base_name}",
-                "target_path": mapped_target,
-                "size_bytes": fsize,
-            }
-        )
+            fsize = src_file.stat().st_size
+            copied_bytes += fsize
+            mapped_target = _format_target_path(f"{target_media_root}{sep}{base_name}", eff_os)
+            path_map[old_p] = mapped_target
+            manifest_media.append(
+                {
+                    "source": old_p,
+                    "bundle_rel": f"media/{base_name}",
+                    "target_path": mapped_target,
+                    "size_bytes": fsize,
+                }
+            )
 
-    def mapper(p: str) -> tuple[str, bool]:
-        if p in path_map:
-            return path_map[p], True
-        return p, False
+        def mapper(p: str) -> tuple[str, bool]:
+            if p in path_map:
+                return path_map[p], True
+            return p, False
 
-    for fname in ("draft_content.json", "draft_info.json"):
-        fp = out_dir / fname
-        ok, data, _ = _is_plaintext_json(fp)
-        if ok and isinstance(data, dict):
-            _rewrite_draft_json_paths(data, mapper)
-            fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        for fp in bundle_draft_jsons:
+            ok, data, _ = _is_plaintext_json(fp)
+            if ok and isinstance(data, dict):
+                _rewrite_draft_json_paths(data, mapper)
+                fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-    # Guarantee both draft_content.json and draft_info.json exist in plaintext inside bundle
-    if (out_dir / "draft_content.json").exists() and not _is_plaintext_json(out_dir / "draft_info.json")[0]:
-        shutil.copy2(out_dir / "draft_content.json", out_dir / "draft_info.json")
-    elif (out_dir / "draft_info.json").exists() and not _is_plaintext_json(out_dir / "draft_content.json")[0]:
-        shutil.copy2(out_dir / "draft_info.json", out_dir / "draft_content.json")
+        # Guarantee both top-level draft_content.json and draft_info.json exist in plaintext inside bundle
+        if (stage_dir / "draft_content.json").exists() and not _is_plaintext_json(stage_dir / "draft_info.json")[0]:
+            shutil.copy2(stage_dir / "draft_content.json", stage_dir / "draft_info.json")
+        elif (stage_dir / "draft_info.json").exists() and not _is_plaintext_json(stage_dir / "draft_content.json")[0]:
+            shutil.copy2(stage_dir / "draft_info.json", stage_dir / "draft_content.json")
 
-    _rewrite_meta_info_paths(out_dir / "draft_meta_info.json", mapper)
+        _rewrite_meta_info_paths(stage_dir / "draft_meta_info.json", mapper)
 
-    manifest = {
-        "ok": len(missing_sources) == 0,
-        "source_draft": str(src_dir),
-        "bundle_dir": str(out_dir),
-        "target_root": target_root,
-        "target_os": eff_os,
-        "mode": args.mode,
-        "media_count": len(manifest_media),
-        "total_media_mb": round(copied_bytes / (1024 * 1024), 2),
-        "missing_sources": missing_sources,
-        "media": manifest_media,
-    }
-    (out_dir / "pack_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Verify EVERY draft JSON in the staged bundle (top-level + Timelines/**) resolves cleanly inside the bundle
+        verify_jsons: list[Path] = [stage_dir / "draft_content.json", stage_dir / "draft_info.json"]
+        if tl_dir.is_dir():
+            for fp in sorted(tl_dir.rglob("*.json")):
+                if fp.name in ("draft_content.json", "draft_info.json"):
+                    verify_jsons.append(fp)
+
+        expected_targets = {m["target_path"]: m["bundle_rel"] for m in manifest_media}
+        unresolved_refs: list[str] = []
+        for fp in verify_jsons:
+            rel_label = str(fp.relative_to(stage_dir))
+            ok_v, data_v, state_v = _is_plaintext_json(fp)
+            if not ok_v or not isinstance(data_v, dict):
+                unresolved_refs.append(f"{rel_label}: unreadable/encrypted JSON ({state_v}) in packed bundle")
+                continue
+            for bucket, ref_p in _collect_media_paths(data_v):
+                rel = expected_targets.get(ref_p)
+                if not rel:
+                    unresolved_refs.append(f"{rel_label}[{bucket}]: unmapped media reference {ref_p!r}")
+                elif args.mode != "manifest-only" and not (stage_dir / rel).exists():
+                    unresolved_refs.append(f"{rel_label}[{bucket}]: packed file missing at {rel}")
+
+        pack_ok = (len(missing_sources) == 0) and (len(unresolved_refs) == 0)
+        manifest = {
+            "ok": pack_ok,
+            "source_draft": str(src_dir),
+            "bundle_dir": str(out_dir),
+            "target_root": target_root,
+            "target_os": eff_os,
+            "mode": args.mode,
+            "media_count": len(manifest_media),
+            "total_media_mb": round(copied_bytes / (1024 * 1024), 2),
+            "missing_sources": missing_sources,
+            "unresolved_bundle_refs": unresolved_refs,
+            "media": manifest_media,
+        }
+        (stage_dir / "pack_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if pack_ok:
+            _atomic_replace_dir(stage_dir, out_dir, allow_overwrite=args.force)
+    finally:
+        if stage_parent.exists():
+            shutil.rmtree(stage_parent, ignore_errors=True)
 
     if args.json:
         print(json.dumps(manifest, ensure_ascii=False, indent=2))
     else:
-        print(f"OK: packed portable draft -> {out_dir}")
+        if manifest["ok"]:
+            print(f"OK: packed portable draft -> {out_dir}")
+        else:
+            print(f"FAIL: pack-draft aborted without modifying {out_dir}")
         print(f"  Media files: {len(manifest_media)} ({manifest['total_media_mb']} MB, mode={args.mode})")
         print(f"  Target root: {target_root} ({eff_os})")
         if missing_sources:
             print(f"  ERR: {len(missing_sources)} missing source file(s): {missing_sources[:5]}")
+        if unresolved_refs:
+            print(f"  ERR: {len(unresolved_refs)} unresolved bundle ref(s): {unresolved_refs[:5]}")
     return 0 if manifest["ok"] else 1
 
 
@@ -713,35 +909,47 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
 
     # 2. Single-pass FFmpeg video QC: blackdetect + freezedetect
     black_events: list[dict[str, float]] = []
-    freeze_events: list[dict[str, float]] = []
+    freeze_events: list[dict[str, Any]] = []
     if v_s:
         vf_parts = [f"blackdetect=d={args.black_min_sec}:pix_th=0.10"]
         if not args.skip_freeze:
             vf_parts.append(f"freezedetect=n=-60dB:d={args.freeze_min_sec}")
-        v_proc = subprocess.run(
-            [ffmpeg_bin, "-v", "info", "-i", str(video_path), "-an", "-vf", ",".join(vf_parts), "-f", "null", "-"],
-            capture_output=True,
-            text=True,
-        )
-        v_log = v_proc.stderr or ""
-        for m in re.finditer(
-            r"black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)", v_log
-        ):
-            black_events.append(
-                {"start_sec": round(float(m.group(1)), 3), "end_sec": round(float(m.group(2)), 3), "duration_sec": round(float(m.group(3)), 3)}
+        try:
+            v_proc = subprocess.run(
+                [ffmpeg_bin, "-v", "info", "-i", str(video_path), "-an", "-vf", ",".join(vf_parts), "-f", "null", "-"],
+                capture_output=True,
+                text=True,
             )
-        cur_fs: float | None = None
-        for line in v_log.splitlines():
-            m_s = re.search(r"freeze_start:\s*([0-9.]+)", line)
-            if m_s:
-                cur_fs = float(m_s.group(1))
-            m_d = re.search(r"freeze_duration:\s*([0-9.]+)", line)
-            m_e = re.search(r"freeze_end:\s*([0-9.]+)", line)
-            if m_e and cur_fs is not None:
-                fe = float(m_e.group(1))
-                fd = float(m_d.group(1)) if m_d else max(0.0, fe - cur_fs)
-                freeze_events.append({"start_sec": round(cur_fs, 3), "end_sec": round(fe, 3), "duration_sec": round(fd, 3)})
-                cur_fs = None
+        except OSError as exc:
+            issues.append(f"FFmpeg video QC failed to launch ({ffmpeg_bin}): {exc}")
+            v_proc = None
+        if v_proc is not None and v_proc.returncode != 0:
+            err_tail = " | ".join((v_proc.stderr or v_proc.stdout or "").strip().splitlines()[-4:])
+            issues.append(f"FFmpeg video QC subprocess failed (exit={v_proc.returncode}): {err_tail}")
+        elif v_proc is not None:
+            v_log = v_proc.stderr or ""
+            for m in re.finditer(
+                r"black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)", v_log
+            ):
+                black_events.append(
+                    {"start_sec": round(float(m.group(1)), 3), "end_sec": round(float(m.group(2)), 3), "duration_sec": round(float(m.group(3)), 3)}
+                )
+            cur_fs: float | None = None
+            for line in v_log.splitlines():
+                m_s = re.search(r"freeze_start:\s*([0-9.]+)", line)
+                if m_s:
+                    cur_fs = float(m_s.group(1))
+                m_d = re.search(r"freeze_duration:\s*([0-9.]+)", line)
+                m_e = re.search(r"freeze_end:\s*([0-9.]+)", line)
+                if m_e and cur_fs is not None:
+                    fe = float(m_e.group(1))
+                    fd = float(m_d.group(1)) if m_d else max(0.0, fe - cur_fs)
+                    freeze_events.append({"start_sec": round(cur_fs, 3), "end_sec": round(fe, 3), "duration_sec": round(fd, 3)})
+                    cur_fs = None
+            # Handle freeze continuing to EOF (freezedetect prints freeze_start without freeze_end at EOF)
+            if cur_fs is not None and duration > cur_fs:
+                fd_eof = round(max(0.0, duration - cur_fs), 3)
+                freeze_events.append({"start_sec": round(cur_fs, 3), "end_sec": round(duration, 3), "duration_sec": fd_eof, "to_eof": True})
 
     for b in black_events:
         # Brief fade-in/out at very start (0.0s) or very end (<0.5s) is a warning; mid-video black is FAIL
@@ -753,63 +961,74 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
             issues.append(msg)
 
     for fr in freeze_events:
-        warnings.append(f"Static/frozen frame {fr['start_sec']}s–{fr['end_sec']}s ({fr['duration_sec']}s)")
+        eof_tag = " [to EOF]" if fr.get("to_eof") else ""
+        warnings.append(f"Static/frozen frame {fr['start_sec']}s–{fr['end_sec']}s ({fr['duration_sec']}s){eof_tag}")
 
     # 3. Single-pass FFmpeg audio QC: silencedetect + ebur128 + volumedetect
-    silence_events: list[dict[str, float]] = []
+    silence_events: list[dict[str, Any]] = []
     audio_metrics: dict[str, Any] = {}
     if a_s:
         af = f"silencedetect=n={args.silence_db}dB:d={args.silence_min_sec},ebur128=peak=true,volumedetect"
-        a_proc = subprocess.run(
-            [ffmpeg_bin, "-v", "info", "-i", str(video_path), "-vn", "-af", af, "-f", "null", "-"],
-            capture_output=True,
-            text=True,
-        )
-        a_log = a_proc.stderr or ""
-        cur_ss: float | None = None
-        for line in a_log.splitlines():
-            m_s = re.search(r"silence_start:\s*([0-9.]+)", line)
-            if m_s:
-                cur_ss = float(m_s.group(1))
-            m_e = re.search(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", line)
-            if m_e:
-                se = float(m_e.group(1))
-                sd = float(m_e.group(2))
-                ss = cur_ss if cur_ss is not None else max(0.0, se - sd)
-                silence_events.append({"start_sec": round(ss, 3), "end_sec": round(se, 3), "duration_sec": round(sd, 3)})
-                cur_ss = None
+        try:
+            a_proc = subprocess.run(
+                [ffmpeg_bin, "-v", "info", "-i", str(video_path), "-vn", "-af", af, "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            issues.append(f"FFmpeg audio QC failed to launch ({ffmpeg_bin}): {exc}")
+            a_proc = None
+        if a_proc is not None and a_proc.returncode != 0:
+            err_tail = " | ".join((a_proc.stderr or a_proc.stdout or "").strip().splitlines()[-4:])
+            issues.append(f"FFmpeg audio QC subprocess failed (exit={a_proc.returncode}): {err_tail}")
+        elif a_proc is not None:
+            a_log = a_proc.stderr or ""
+            cur_ss: float | None = None
+            for line in a_log.splitlines():
+                m_s = re.search(r"silence_start:\s*([0-9.]+)", line)
+                if m_s:
+                    cur_ss = float(m_s.group(1))
+                m_e = re.search(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", line)
+                if m_e:
+                    se = float(m_e.group(1))
+                    sd = float(m_e.group(2))
+                    ss = cur_ss if cur_ss is not None else max(0.0, se - sd)
+                    silence_events.append({"start_sec": round(ss, 3), "end_sec": round(se, 3), "duration_sec": round(sd, 3)})
+                    cur_ss = None
+            if cur_ss is not None and duration > cur_ss:
+                silence_events.append({"start_sec": round(cur_ss, 3), "end_sec": round(duration, 3), "duration_sec": round(max(0.0, duration - cur_ss), 3), "to_eof": True})
 
-        m_i = re.findall(r"I:\s*(-?[0-9.]+)\s*LUFS", a_log)
-        m_lra = re.findall(r"LRA:\s*(-?[0-9.]+)\s*LU", a_log)
-        m_tp = re.findall(r"Peak:\s*(-?[0-9.]+)\s*dBFS", a_log)
-        m_mean = re.search(r"mean_volume:\s*(-?[0-9.]+)\s*dB", a_log)
-        m_max = re.search(r"max_volume:\s*(-?[0-9.]+)\s*dB", a_log)
+            m_i = re.findall(r"I:\s*(-?[0-9.]+)\s*LUFS", a_log)
+            m_lra = re.findall(r"LRA:\s*(-?[0-9.]+)\s*LU", a_log)
+            m_tp = re.findall(r"Peak:\s*(-?[0-9.]+)\s*dBFS", a_log)
+            m_mean = re.search(r"mean_volume:\s*(-?[0-9.]+)\s*dB", a_log)
+            m_max = re.search(r"max_volume:\s*(-?[0-9.]+)\s*dB", a_log)
 
-        if m_i:
-            audio_metrics["integrated_lufs"] = float(m_i[-1])
-        if m_lra:
-            audio_metrics["lra_lu"] = float(m_lra[-1])
-        if m_tp:
-            audio_metrics["true_peak_dbtp"] = float(m_tp[-1])
-        if m_mean:
-            audio_metrics["mean_volume_db"] = float(m_mean.group(1))
-        if m_max:
-            audio_metrics["max_volume_db"] = float(m_max.group(1))
+            if m_i:
+                audio_metrics["integrated_lufs"] = float(m_i[-1])
+            if m_lra:
+                audio_metrics["lra_lu"] = float(m_lra[-1])
+            if m_tp:
+                audio_metrics["true_peak_dbtp"] = float(m_tp[-1])
+            if m_mean:
+                audio_metrics["mean_volume_db"] = float(m_mean.group(1))
+            if m_max:
+                audio_metrics["max_volume_db"] = float(m_max.group(1))
 
-        tp = audio_metrics.get("true_peak_dbtp")
-        if tp is not None:
-            if tp > 0.0:
-                issues.append(f"Audio true-peak clipping: {tp} dBTP (> 0.0 dBTP).")
-            elif tp > -0.5:
-                warnings.append(f"Audio near-clipping true peak: {tp} dBTP (> -0.5 dBTP).")
-        lufs = audio_metrics.get("integrated_lufs")
-        if lufs is not None:
-            if lufs < -24.0:
-                warnings.append(f"Audio is quiet: {lufs} LUFS (< -24 LUFS; check if JianYing Loudness Normalization was left on).")
-            elif lufs > -9.0:
-                warnings.append(f"Audio is very loud: {lufs} LUFS (> -9 LUFS).")
-        for si in silence_events:
-            warnings.append(f"Audio silence gap {si['start_sec']}s–{si['end_sec']}s ({si['duration_sec']}s)")
+            tp = audio_metrics.get("true_peak_dbtp")
+            if tp is not None:
+                if tp > 0.0:
+                    issues.append(f"Audio true-peak clipping: {tp} dBTP (> 0.0 dBTP).")
+                elif tp > -0.5:
+                    warnings.append(f"Audio near-clipping true peak: {tp} dBTP (> -0.5 dBTP).")
+            lufs = audio_metrics.get("integrated_lufs")
+            if lufs is not None:
+                if lufs < -24.0:
+                    warnings.append(f"Audio is quiet: {lufs} LUFS (< -24 LUFS; check if JianYing Loudness Normalization was left on).")
+                elif lufs > -9.0:
+                    warnings.append(f"Audio is very loud: {lufs} LUFS (> -9 LUFS).")
+            for si in silence_events:
+                warnings.append(f"Audio silence gap {si['start_sec']}s–{si['end_sec']}s ({si['duration_sec']}s)")
 
     # 4. Optional visual QC contact sheet via sibling media_tools.py
     cs_out = None
@@ -889,6 +1108,40 @@ def _extract_text_material_plain(raw_content: Any) -> str:
         except Exception:
             pass
     return s
+
+
+_TITLE_FIELD_SEP_RE = re.compile(r"[\s|｜·•—\-/:：，,()（）【】]+")
+
+
+def _leader_title_matches_exactly(txt: str, name: str, expected_title: str) -> bool:
+    """Compare the full title field of a lower-third card against expected_title (rejects substring and split-line modifier bypasses)."""
+    exp = expected_title.strip()
+    if not exp:
+        return True
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    # Multi-line lower-third card: all non-name lines combined form the full title field
+    if len(lines) >= 2:
+        if name in lines:
+            non_name_lines = [ln for ln in lines if ln != name]
+        else:
+            non_name_lines = [ln.replace(name, " ", 1).strip() if name in ln else ln for ln in lines]
+            non_name_lines = [ln for ln in non_name_lines if ln]
+        if not non_name_lines:
+            return False
+        joined_tight = "".join(non_name_lines).strip()
+        joined_space = " ".join(non_name_lines).strip()
+        return joined_tight == exp or joined_space == exp
+    # Single-line card (e.g. "张三 副主任" or "副主任 张三" or "张三｜副主任")
+    raw = lines[0] if lines else txt.strip()
+    if name in raw:
+        remainder = raw.replace(name, " ", 1).strip()
+        cleaned = _TITLE_FIELD_SEP_RE.sub(" ", remainder).strip()
+        if cleaned == exp:
+            return True
+        parts = [p for p in _TITLE_FIELD_SEP_RE.split(remainder) if p]
+        if len(parts) == 1 and parts[0] == exp:
+            return True
+    return False
 
 
 def cmd_check_leaders(args: argparse.Namespace) -> int:
@@ -983,7 +1236,7 @@ def cmd_check_leaders(args: argparse.Namespace) -> int:
     for start_us, tname, txt in text_hits:
         for r in roster:
             if r["name"] in txt:
-                has_exact = r["title"] in txt
+                has_exact = _leader_title_matches_exactly(txt, r["name"], r["title"])
                 title_matches.append(
                     {"order": r["order"], "name": r["name"], "time_sec": round(start_us / 1e6, 3), "text": txt, "exact_title": has_exact}
                 )

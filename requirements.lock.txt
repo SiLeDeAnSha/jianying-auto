@@ -1,0 +1,6 @@
+# Pinned verified runtime dependencies for jianying-auto (Python 3.12)
+pyJianYingDraft @ git+https://github.com/GuanYixuan/pyJianYingDraft.git@1e228479dda361e312e85f6037002346cf6dca9a
+pymediainfo==7.0.1
+imageio==2.38.2
+pillow==13.0.0
+numpy==2.5.5

@@ -191,13 +191,34 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
     else:
         new_src_start = float(args.src_start or 0.0)
 
-    # Register replacement in plan['media'] if user passed a file path rather than an existing alias
-    if new_src_key not in media_map:
-        if args.alias:
-            plan.setdefault("media", {})[args.alias] = str(new_path)
-            seg["src"] = args.alias
-        else:
-            seg["src"] = str(new_path)
+    # Register replacement in plan['media'] safely without clobbering an alias shared by other segments
+    if args.alias:
+        alias_key = str(args.alias).strip()
+        if alias_key in media_map:
+            existing_path = _resolve_media_path(alias_key, media_map, media_root)
+            other_refs = 0
+            for t in plan.get("tracks") or []:
+                for s_item in t.get("segments") or []:
+                    if s_item is seg:
+                        continue
+                    if str(s_item.get("src") or "").strip() == alias_key:
+                        other_refs += 1
+            if other_refs > 0 and existing_path.resolve() != new_path.resolve():
+                return _emit(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Alias {alias_key!r} is shared by {other_refs} other segment(s) "
+                            f"(currently mapped to {existing_path}); refusing to overwrite shared alias. "
+                            "Choose a distinct --alias or omit --alias."
+                        ),
+                    },
+                    code=1,
+                )
+        plan.setdefault("media", {})[alias_key] = str(new_path)
+        seg["src"] = alias_key
+    elif new_src_key not in media_map:
+        seg["src"] = str(new_path)
     else:
         seg["src"] = new_src_key
 

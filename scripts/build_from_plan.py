@@ -18,8 +18,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 IS_WIN = sys.platform == "win32"
@@ -578,7 +581,36 @@ def _validate_and_apply_leaders(
         miss_str = ", ".join(f"#{r['order']} {r['name']}" for r in missing_leaders)
         warnings.append(f"Leader(s) in roster not present on timeline: {miss_str}.")
 
-    # 4. Check verbatim name + title lock on existing text tracks
+    # 4. Check verbatim name + full title field lock on existing text tracks
+    sep_re = re.compile(r"[\s|｜·•—\-/:：，,()（）【】]+")
+
+    def _title_matches_full_field(txt: str, name: str, expected_title: str) -> bool:
+        exp = expected_title.strip()
+        if not exp:
+            return True
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            # All non-name lines together form the full title field; NEVER match a single line while ignoring extra modifier lines (e.g. 常务\n副主任)
+            if name in lines:
+                non_name = [ln for ln in lines if ln != name]
+            else:
+                non_name = [ln.replace(name, " ", 1).strip() if name in ln else ln for ln in lines]
+                non_name = [ln for ln in non_name if ln]
+            if not non_name:
+                return False
+            joined_tight = "".join(non_name).strip()
+            joined_space = " ".join(non_name).strip()
+            return joined_tight == exp or joined_space == exp
+        raw = lines[0] if lines else txt.strip()
+        if name in raw:
+            rem = raw.replace(name, " ", 1).strip()
+            if sep_re.sub(" ", rem).strip() == exp:
+                return True
+            parts = [p for p in sep_re.split(rem) if p]
+            if len(parts) == 1 and parts[0] == exp:
+                return True
+        return False
+
     for t_type, t_name, norm_segs in resolved_tracks:
         if t_type != "text":
             continue
@@ -589,8 +621,16 @@ def _validate_and_apply_leaders(
             txt = str(seg_cfg.get("text") or "")
             for r in roster:
                 if r["name"] in txt:
-                    looks_like_card = is_lt_track or ("\n" in txt and len(txt) <= 45)
-                    if looks_like_card and r["title"] not in txt:
+                    looks_like_card = (
+                        is_lt_track
+                        or ("\n" in txt and len(txt) <= 45)
+                        or (
+                            len(txt) <= 30
+                            and not any(p in txt for p in "。！？；")
+                            and (r["title"] in txt or any(sep in txt for sep in (" ", "\t", "|", "｜", "·", "—", ":")))
+                        )
+                    )
+                    if looks_like_card and not _title_matches_full_field(txt, r["name"], r["title"]):
                         violations.append(
                             f"Verbatim leader title mismatch on track {t_name!r} at {seg_cfg['_start_us']/1e6:.3f}s: "
                             f"found {txt!r}, expected exact title {r['title']!r} for {r['name']}."
@@ -658,6 +698,54 @@ def _validate_and_apply_leaders(
     }
 
 
+def _validate_draft_name(draft_name: str, draft_root: Path) -> Path:
+    """Validate draft_name is a single safe child directory name that cannot escape draft_root or alias another draft."""
+    name = draft_name.strip()
+    if not name:
+        raise ValueError("Plan is missing required field 'draft_name'.")
+    if name in (".", "..") or name.startswith("."):
+        raise ValueError(f"Invalid draft_name {draft_name!r}: cannot be '.', '..', or hidden.")
+    if any(sep in name for sep in ("/", "\\", "\x00")) or any(ord(ch) < 32 for ch in name):
+        raise ValueError(f"Invalid draft_name {draft_name!r}: path separators and control characters are forbidden.")
+    root_res = draft_root.expanduser().resolve()
+    direct = root_res / name
+    # Refuse symlinks (even if pointing to a sibling inside draft_root) so an alias can never overwrite another draft
+    if direct.is_symlink():
+        raise ValueError(
+            f"Invalid draft_name {draft_name!r}: {direct} is a symlink alias (-> {direct.resolve()}); "
+            "refusing to write through a draft symlink."
+        )
+    cand = direct.resolve()
+    if cand != direct or cand.parent != root_res or cand == root_res:
+        raise ValueError(f"Invalid draft_name {draft_name!r}: resolved path {cand} escapes or aliases another directory under {root_res}.")
+    return direct
+
+
+def _atomic_publish_draft_dir(staged_dir: Path, target_dir: Path, *, allow_replace: bool) -> None:
+    """Atomically publish staged_dir -> target_dir, restoring old target_dir if replacement fails."""
+    if target_dir.exists() and not allow_replace:
+        raise FileExistsError(
+            f"Draft already exists (refusing to overwrite): {target_dir}. "
+            "Use a new draft_name or pass --allow-replace."
+        )
+    backup_dir: Path | None = None
+    if target_dir.exists():
+        backup_dir = target_dir.parent / f".tmp_backup_{os.getpid()}_{int(time.time() * 1000)}_{target_dir.name}"
+        os.replace(target_dir, backup_dir)
+    try:
+        os.replace(staged_dir, target_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            try:
+                os.replace(backup_dir, target_dir)
+            except OSError:
+                pass
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     try:
         import pyJianYingDraft as draft
@@ -668,13 +756,11 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         ) from exc
 
     draft_name = str(plan.get("draft_name") or "").strip()
-    if not draft_name:
-        raise ValueError("Plan is missing required field 'draft_name'.")
     width = int(plan.get("width", 1920))
     height = int(plan.get("height", 1080))
     fps = int(plan.get("fps", 30))
     draft_root = Path(args.root).expanduser().resolve()
-    draft_dir = draft_root / draft_name
+    draft_dir = _validate_draft_name(draft_name, draft_root)
 
     if not args.dry_run and draft_dir.exists() and not args.allow_replace:
         raise FileExistsError(
@@ -798,13 +884,17 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         warnings=warnings,
     )
 
-    # Build script (in-memory during dry_run using ScriptFile, or real DraftFolder on build)
+    # Build script (in-memory during dry_run, or inside an isolated staging dir before atomic publish)
+    stage_root: Path | None = None
+    stage_draft_dir: Path | None = None
     if args.dry_run:
         script = draft.ScriptFile(width, height, fps, maintrack_adsorb=True)
     else:
         draft_root.mkdir(parents=True, exist_ok=True)
-        folder = draft.DraftFolder(str(draft_root))
-        script = folder.create_draft(draft_name, width, height, fps=fps, allow_replace=args.allow_replace)
+        stage_root = Path(tempfile.mkdtemp(prefix=f".tmp_build_{os.getpid()}_", dir=str(draft_root)))
+        stage_draft_dir = stage_root / draft_name
+        folder = draft.DraftFolder(str(stage_root))
+        script = folder.create_draft(draft_name, width, height, fps=fps, allow_replace=True)
 
     track_type_enum = {
         "video": draft.TrackType.video,
@@ -813,302 +903,320 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
     }
     total_transitions = 0
     total_filters = 0
+    actual_max_end_us = 0
 
-    for t_type, t_name, norm_segs in resolved_tracks:
-        script.append_track(draft.TrackSpec(track_type_enum[t_type], name=t_name))
-        for seg_cfg in norm_segs:
-            label = seg_cfg["_label"]
-            start_us = seg_cfg["_start_us"]
-            dur_us = seg_cfg["_dur_us"]
+    try:
+        for t_type, t_name, norm_segs in resolved_tracks:
+            script.append_track(draft.TrackSpec(track_type_enum[t_type], name=t_name))
+            for seg_cfg in norm_segs:
+                label = seg_cfg["_label"]
+                start_us = seg_cfg["_start_us"]
+                dur_us = seg_cfg["_dur_us"]
 
-            if t_type == "video":
-                path = _resolve_media_path(str(seg_cfg["src"]), media_map, media_root)
-                mat = _get_video_mat(path)
-                speed = float(seg_cfg.get("speed", 1.0))
-                if speed <= 0:
-                    raise ValueError(f"{label}: speed must be > 0 (got {speed}).")
-                src_start_us = _to_us(float(seg_cfg.get("src_start", 0.0)))
-                src_dur_us = _to_us((dur_us / 1_000_000.0) * speed)
-                is_image = getattr(mat, "material_type", "") == "photo"
-                if not is_image and mat.duration > 0 and (src_start_us + src_dur_us) > mat.duration + 20_000:
-                    raise ValueError(
-                        f"{label}: source overflow on {path.name}: "
-                        f"src_start={src_start_us/1e6:.3f}s + src_dur={src_dur_us/1e6:.3f}s "
-                        f"> file_duration={mat.duration/1e6:.3f}s."
-                    )
-                if not is_image and mat.duration > 0 and (src_start_us + src_dur_us) > mat.duration:
-                    src_dur_us = max(1, mat.duration - src_start_us)
-
-                clip_settings = _build_clip_settings(draft, seg_cfg.get("clip"), seg_cfg.get("pos"))
-                volume = float(seg_cfg.get("volume", 0.0))
-                seg = draft.VideoSegment(
-                    mat,
-                    draft.Timerange(start_us, dur_us),
-                    source_timerange=None if is_image else draft.Timerange(src_start_us, src_dur_us),
-                    speed=speed if abs(speed - 1.0) > 1e-4 else None,
-                    volume=volume,
-                    clip_settings=clip_settings,
-                )
-
-                # Color profile + per-segment tonal overrides
-                prof: dict[str, Any] = {}
-                if seg_cfg.get("color_profile"):
-                    pname = str(seg_cfg["color_profile"])
-                    if pname not in color_profiles:
-                        raise ValueError(f"{label}: unknown color_profile {pname!r}.")
-                    prof.update(color_profiles[pname])
-                for k in ("brightness", "contrast", "saturation", "filter", "filter_intensity"):
-                    if k in seg_cfg and seg_cfg[k] is not None:
-                        prof[k] = seg_cfg[k]
-
-                if prof.get("filter"):
-                    f_cfg = prof["filter"]
-                    if isinstance(f_cfg, dict):
-                        f_enum = _resolve_enum(draft, ["FilterType"], str(f_cfg["name"]))
-                        f_int = float(f_cfg.get("intensity", prof.get("filter_intensity", 35.0)))
-                    else:
-                        f_enum = _resolve_enum(draft, ["FilterType"], str(f_cfg))
-                        f_int = float(prof.get("filter_intensity", 35.0))
-                    seg.add_filter(f_enum, intensity=f_int)
-                    total_filters += 1
-
-                for prop_name in ("brightness", "contrast", "saturation"):
-                    if prop_name in prof and prof[prop_name] is not None:
-                        seg.add_keyframe(getattr(draft.KeyframeProperty, prop_name), 0, float(prof[prop_name]))
-
-                # Optional video effect(s)
-                effects = seg_cfg.get("effects") or ([seg_cfg["effect"]] if seg_cfg.get("effect") else [])
-                for eff in effects:
-                    eff_name = eff["name"] if isinstance(eff, dict) else str(eff)
-                    eff_enum = _resolve_enum(draft, ["VideoSceneEffectType", "VideoCharacterEffectType"], eff_name)
-                    seg.add_effect(eff_enum)
-
-                # Optional Ken Burns zoom shorthand: [z0, z1]
-                if seg_cfg.get("zoom"):
-                    z0, z1 = float(seg_cfg["zoom"][0]), float(seg_cfg["zoom"][1])
-                    seg.add_keyframe(draft.KeyframeProperty.uniform_scale, 0, z0)
-                    seg.add_keyframe(draft.KeyframeProperty.uniform_scale, dur_us, z1)
-
-                # Optional arbitrary keyframes
-                if seg_cfg.get("keyframes"):
-                    _apply_keyframes(draft, seg, seg_cfg["keyframes"])
-
-                # Optional animations
-                anims = seg_cfg.get("animations") or {}
-                if anims.get("intro"):
-                    seg.add_animation(_resolve_enum(draft, ["IntroType"], str(anims["intro"])))
-                if anims.get("outro"):
-                    seg.add_animation(_resolve_enum(draft, ["OutroType"], str(anims["outro"])))
-                if anims.get("group"):
-                    seg.add_animation(_resolve_enum(draft, ["GroupAnimationType"], str(anims["group"])))
-
-                # Optional audio fade on video clip
-                fin = float(seg_cfg.get("fade_in", 0.0))
-                fout = float(seg_cfg.get("fade_out", 0.0))
-                if volume > 0 and (fin > 0 or fout > 0) and hasattr(seg, "add_fade"):
-                    seg.add_fade(_to_us(fin), _to_us(fout))
-
-                # CRITICAL RULE: register transition BEFORE script.add_segment
-                if seg_cfg.get("transition"):
-                    tr = seg_cfg["transition"]
-                    if isinstance(tr, str):
-                        tr_name, tr_dur = tr, 0.25
-                    else:
-                        tr_name = str(tr["name"])
-                        tr_dur = float(tr.get("duration", 0.25))
-                    tr_enum = _resolve_enum(draft, ["TransitionType"], tr_name)
-                    seg.add_transition(tr_enum, duration=_to_us(tr_dur))
-                    total_transitions += 1
-
-                script.add_segment(seg, t_name)
-
-            elif t_type == "audio":
-                path = _resolve_media_path(str(seg_cfg["src"]), media_map, media_root)
-                mat = _get_audio_mat(path)
-                speed = float(seg_cfg.get("speed", 1.0))
-                src_start_us = _to_us(float(seg_cfg.get("src_start", 0.0)))
-                src_dur_us = _to_us((dur_us / 1_000_000.0) * speed)
-                if mat.duration > 0 and (src_start_us + src_dur_us) > mat.duration:
-                    if seg_cfg.get("clamp_to_source", True):
-                        avail = max(1, mat.duration - src_start_us)
-                        src_dur_us = avail
-                        dur_us = int(round(avail / speed))
-                    else:
+                if t_type == "video":
+                    path = _resolve_media_path(str(seg_cfg["src"]), media_map, media_root)
+                    mat = _get_video_mat(path)
+                    speed = float(seg_cfg.get("speed", 1.0))
+                    if speed <= 0:
+                        raise ValueError(f"{label}: speed must be > 0 (got {speed}).")
+                    src_start_us = _to_us(float(seg_cfg.get("src_start", 0.0)))
+                    src_dur_us = _to_us((dur_us / 1_000_000.0) * speed)
+                    is_image = getattr(mat, "material_type", "") == "photo"
+                    if not is_image and mat.duration > 0 and (src_start_us + src_dur_us) > mat.duration + 20_000:
                         raise ValueError(
-                            f"{label}: audio source overflow on {path.name} "
-                            f"({(src_start_us + src_dur_us)/1e6:.3f}s > {mat.duration/1e6:.3f}s)."
+                            f"{label}: source overflow on {path.name}: "
+                            f"src_start={src_start_us/1e6:.3f}s + src_dur={src_dur_us/1e6:.3f}s "
+                            f"> file_duration={mat.duration/1e6:.3f}s."
                         )
-                seg = draft.AudioSegment(
-                    mat,
-                    draft.Timerange(start_us, dur_us),
-                    source_timerange=draft.Timerange(src_start_us, src_dur_us),
-                    speed=speed if abs(speed - 1.0) > 1e-4 else None,
-                    volume=float(seg_cfg.get("volume", 1.0)),
-                )
-                fin = float(seg_cfg.get("fade_in", 0.0))
-                fout = float(seg_cfg.get("fade_out", 0.0))
-                if fin > 0 or fout > 0:
-                    seg.add_fade(_to_us(fin), _to_us(fout))
-                if seg_cfg.get("keyframes"):
-                    _apply_keyframes(draft, seg, seg_cfg["keyframes"])
-                script.add_segment(seg, t_name)
+                    if not is_image and mat.duration > 0 and (src_start_us + src_dur_us) > mat.duration:
+                        src_dur_us = max(1, mat.duration - src_start_us)
 
-            elif t_type == "text":
-                text_body = str(seg_cfg.get("text") or "")
-                if not text_body:
-                    raise ValueError(f"{label}: text segment has empty 'text'.")
-                style_cfg: dict[str, Any] = {}
-                raw_style = seg_cfg.get("style")
-                if isinstance(raw_style, str):
-                    if raw_style not in text_styles:
-                        raise ValueError(f"{label}: unknown text_style {raw_style!r}.")
-                    style_cfg.update(text_styles[raw_style])
-                elif isinstance(raw_style, dict):
-                    if raw_style.get("base") and raw_style["base"] in text_styles:
-                        style_cfg.update(text_styles[raw_style["base"]])
-                    style_cfg.update(raw_style)
-                # Direct segment overrides
-                for k in ("font", "size", "bold", "italic", "underline", "color", "alpha", "align", "border", "shadow", "background", "anim_in", "anim_out", "anim_dur"):
-                    if k in seg_cfg and seg_cfg[k] is not None:
-                        style_cfg[k] = seg_cfg[k]
+                    clip_settings = _build_clip_settings(draft, seg_cfg.get("clip"), seg_cfg.get("pos"))
+                    volume = float(seg_cfg.get("volume", 0.0))
+                    seg = draft.VideoSegment(
+                        mat,
+                        draft.Timerange(start_us, dur_us),
+                        source_timerange=None if is_image else draft.Timerange(src_start_us, src_dur_us),
+                        speed=speed if abs(speed - 1.0) > 1e-4 else None,
+                        volume=volume,
+                        clip_settings=clip_settings,
+                    )
 
-                font_enum = None
-                if style_cfg.get("font"):
-                    font_name = str(style_cfg["font"])
-                    font_enum = _resolve_enum(draft, ["FontType"], font_name)
-                    if not allow_commercial_font and not _is_font_free_hint(font_name):
-                        warnings.append(
-                            f"Font {font_name!r} on {label} is not in the built-in free-commercial whitelist; "
-                            "confirm commercial license or JianYing membership coverage."
+                    # Color profile + per-segment tonal overrides
+                    prof: dict[str, Any] = {}
+                    if seg_cfg.get("color_profile"):
+                        pname = str(seg_cfg["color_profile"])
+                        if pname not in color_profiles:
+                            raise ValueError(f"{label}: unknown color_profile {pname!r}.")
+                        prof.update(color_profiles[pname])
+                    for k in ("brightness", "contrast", "saturation", "filter", "filter_intensity"):
+                        if k in seg_cfg and seg_cfg[k] is not None:
+                            prof[k] = seg_cfg[k]
+
+                    if prof.get("filter"):
+                        f_cfg = prof["filter"]
+                        if isinstance(f_cfg, dict):
+                            f_enum = _resolve_enum(draft, ["FilterType"], str(f_cfg["name"]))
+                            f_int = float(f_cfg.get("intensity", prof.get("filter_intensity", 35.0)))
+                        else:
+                            f_enum = _resolve_enum(draft, ["FilterType"], str(f_cfg))
+                            f_int = float(prof.get("filter_intensity", 35.0))
+                        seg.add_filter(f_enum, intensity=f_int)
+                        total_filters += 1
+
+                    for prop_name in ("brightness", "contrast", "saturation"):
+                        if prop_name in prof and prof[prop_name] is not None:
+                            seg.add_keyframe(getattr(draft.KeyframeProperty, prop_name), 0, float(prof[prop_name]))
+
+                    # Optional video effect(s)
+                    effects = seg_cfg.get("effects") or ([seg_cfg["effect"]] if seg_cfg.get("effect") else [])
+                    for eff in effects:
+                        eff_name = eff["name"] if isinstance(eff, dict) else str(eff)
+                        eff_enum = _resolve_enum(draft, ["VideoSceneEffectType", "VideoCharacterEffectType"], eff_name)
+                        seg.add_effect(eff_enum)
+
+                    # Optional Ken Burns zoom shorthand: [z0, z1]
+                    if seg_cfg.get("zoom"):
+                        z0, z1 = float(seg_cfg["zoom"][0]), float(seg_cfg["zoom"][1])
+                        seg.add_keyframe(draft.KeyframeProperty.uniform_scale, 0, z0)
+                        seg.add_keyframe(draft.KeyframeProperty.uniform_scale, dur_us, z1)
+
+                    # Optional arbitrary keyframes
+                    if seg_cfg.get("keyframes"):
+                        _apply_keyframes(draft, seg, seg_cfg["keyframes"])
+
+                    # Optional animations
+                    anims = seg_cfg.get("animations") or {}
+                    if anims.get("intro"):
+                        seg.add_animation(_resolve_enum(draft, ["IntroType"], str(anims["intro"])))
+                    if anims.get("outro"):
+                        seg.add_animation(_resolve_enum(draft, ["OutroType"], str(anims["outro"])))
+                    if anims.get("group"):
+                        seg.add_animation(_resolve_enum(draft, ["GroupAnimationType"], str(anims["group"])))
+
+                    # Optional audio fade on video clip
+                    fin = float(seg_cfg.get("fade_in", 0.0))
+                    fout = float(seg_cfg.get("fade_out", 0.0))
+                    if volume > 0 and (fin > 0 or fout > 0) and hasattr(seg, "add_fade"):
+                        seg.add_fade(_to_us(fin), _to_us(fout))
+
+                    # CRITICAL RULE: register transition BEFORE script.add_segment
+                    if seg_cfg.get("transition"):
+                        tr = seg_cfg["transition"]
+                        if isinstance(tr, str):
+                            tr_name, tr_dur = tr, 0.25
+                        else:
+                            tr_name = str(tr["name"])
+                            tr_dur = float(tr.get("duration", 0.25))
+                        tr_enum = _resolve_enum(draft, ["TransitionType"], tr_name)
+                        seg.add_transition(tr_enum, duration=_to_us(tr_dur))
+                        total_transitions += 1
+
+                    script.add_segment(seg, t_name)
+                    actual_max_end_us = max(actual_max_end_us, start_us + dur_us)
+
+                elif t_type == "audio":
+                    path = _resolve_media_path(str(seg_cfg["src"]), media_map, media_root)
+                    mat = _get_audio_mat(path)
+                    speed = float(seg_cfg.get("speed", 1.0))
+                    src_start_us = _to_us(float(seg_cfg.get("src_start", 0.0)))
+                    src_dur_us = _to_us((dur_us / 1_000_000.0) * speed)
+                    if mat.duration > 0 and (src_start_us + src_dur_us) > mat.duration:
+                        if seg_cfg.get("clamp_to_source", True):
+                            avail = max(1, mat.duration - src_start_us)
+                            src_dur_us = avail
+                            dur_us = int(round(avail / speed))
+                        else:
+                            raise ValueError(
+                                f"{label}: audio source overflow on {path.name} "
+                                f"({(src_start_us + src_dur_us)/1e6:.3f}s > {mat.duration/1e6:.3f}s)."
+                            )
+                    seg = draft.AudioSegment(
+                        mat,
+                        draft.Timerange(start_us, dur_us),
+                        source_timerange=draft.Timerange(src_start_us, src_dur_us),
+                        speed=speed if abs(speed - 1.0) > 1e-4 else None,
+                        volume=float(seg_cfg.get("volume", 1.0)),
+                    )
+                    fin = float(seg_cfg.get("fade_in", 0.0))
+                    fout = float(seg_cfg.get("fade_out", 0.0))
+                    if fin > 0 or fout > 0:
+                        seg.add_fade(_to_us(fin), _to_us(fout))
+                    if seg_cfg.get("keyframes"):
+                        _apply_keyframes(draft, seg, seg_cfg["keyframes"])
+                    script.add_segment(seg, t_name)
+                    actual_max_end_us = max(actual_max_end_us, start_us + dur_us)
+
+                elif t_type == "text":
+                    text_body = str(seg_cfg.get("text") or "")
+                    if not text_body:
+                        raise ValueError(f"{label}: text segment has empty 'text'.")
+                    style_cfg: dict[str, Any] = {}
+                    raw_style = seg_cfg.get("style")
+                    if isinstance(raw_style, str):
+                        if raw_style not in text_styles:
+                            raise ValueError(f"{label}: unknown text_style {raw_style!r}.")
+                        style_cfg.update(text_styles[raw_style])
+                    elif isinstance(raw_style, dict):
+                        if raw_style.get("base") and raw_style["base"] in text_styles:
+                            style_cfg.update(text_styles[raw_style["base"]])
+                        style_cfg.update(raw_style)
+                    # Direct segment overrides
+                    for k in ("font", "size", "bold", "italic", "underline", "color", "alpha", "align", "border", "shadow", "background", "anim_in", "anim_out", "anim_dur"):
+                        if k in seg_cfg and seg_cfg[k] is not None:
+                            style_cfg[k] = seg_cfg[k]
+
+                    font_enum = None
+                    if style_cfg.get("font"):
+                        font_name = str(style_cfg["font"])
+                        font_enum = _resolve_enum(draft, ["FontType"], font_name)
+                        if not allow_commercial_font and not _is_font_free_hint(font_name):
+                            warnings.append(
+                                f"Font {font_name!r} on {label} is not in the built-in free-commercial whitelist; "
+                                "confirm commercial license or JianYing membership coverage."
+                            )
+
+                    ts_kwargs: dict[str, Any] = {
+                        "size": float(style_cfg.get("size", 6.0)),
+                        "bold": bool(style_cfg.get("bold", False)),
+                        "italic": bool(style_cfg.get("italic", False)),
+                        "underline": bool(style_cfg.get("underline", False)),
+                        "color": _parse_color(style_cfg.get("color"), (1.0, 1.0, 1.0)),
+                        "alpha": float(style_cfg.get("alpha", 1.0)),
+                        "align": int(style_cfg.get("align", 1)),
+                        "letter_spacing": int(style_cfg.get("letter_spacing", 0)),
+                        "line_spacing": int(style_cfg.get("line_spacing", 0)),
+                        "auto_wrapping": bool(style_cfg.get("auto_wrapping", False)),
+                        "max_line_width": float(style_cfg.get("max_line_width", 0.82)),
+                    }
+                    text_style = draft.TextStyle(**ts_kwargs)
+
+                    border_obj = None
+                    if style_cfg.get("border"):
+                        b = style_cfg["border"]
+                        border_obj = draft.TextBorder(
+                            alpha=float(b.get("alpha", 1.0)),
+                            color=_parse_color(b.get("color"), (0.0, 0.0, 0.0)),
+                            width=float(b.get("width", 24.0)),
                         )
 
-                ts_kwargs: dict[str, Any] = {
-                    "size": float(style_cfg.get("size", 6.0)),
-                    "bold": bool(style_cfg.get("bold", False)),
-                    "italic": bool(style_cfg.get("italic", False)),
-                    "underline": bool(style_cfg.get("underline", False)),
-                    "color": _parse_color(style_cfg.get("color"), (1.0, 1.0, 1.0)),
-                    "alpha": float(style_cfg.get("alpha", 1.0)),
-                    "align": int(style_cfg.get("align", 1)),
-                    "letter_spacing": int(style_cfg.get("letter_spacing", 0)),
-                    "line_spacing": int(style_cfg.get("line_spacing", 0)),
-                    "auto_wrapping": bool(style_cfg.get("auto_wrapping", False)),
-                    "max_line_width": float(style_cfg.get("max_line_width", 0.82)),
-                }
-                text_style = draft.TextStyle(**ts_kwargs)
+                    shadow_obj = None
+                    if style_cfg.get("shadow"):
+                        sh = style_cfg["shadow"]
+                        shadow_obj = draft.TextShadow(
+                            alpha=float(sh.get("alpha", 0.8)),
+                            color=_parse_color(sh.get("color"), (0.0, 0.0, 0.0)),
+                            diffuse=float(sh.get("diffuse", 15.0)),
+                            distance=float(sh.get("distance", 5.0)),
+                            angle=float(sh.get("angle", -45.0)),
+                        )
 
-                border_obj = None
-                if style_cfg.get("border"):
-                    b = style_cfg["border"]
-                    border_obj = draft.TextBorder(
-                        alpha=float(b.get("alpha", 1.0)),
-                        color=_parse_color(b.get("color"), (0.0, 0.0, 0.0)),
-                        width=float(b.get("width", 24.0)),
+                    bg_obj = None
+                    if style_cfg.get("background"):
+                        bg = style_cfg["background"]
+                        bg_obj = draft.TextBackground(
+                            color=_color_to_hex(bg.get("color"), "#000000"),
+                            style=int(bg.get("style", 1)),
+                            alpha=float(bg.get("alpha", 0.75)),
+                            round_radius=float(bg.get("round_radius", 0.15)),
+                            height=float(bg.get("height", 0.14)),
+                            width=float(bg.get("width", 0.14)),
+                        )
+
+                    clip_settings = _build_clip_settings(draft, seg_cfg.get("clip"), seg_cfg.get("pos"))
+                    seg = draft.TextSegment(
+                        text_body,
+                        draft.Timerange(start_us, dur_us),
+                        font=font_enum,
+                        style=text_style,
+                        border=border_obj,
+                        shadow=shadow_obj,
+                        background=bg_obj,
+                        clip_settings=clip_settings,
                     )
 
-                shadow_obj = None
-                if style_cfg.get("shadow"):
-                    sh = style_cfg["shadow"]
-                    shadow_obj = draft.TextShadow(
-                        alpha=float(sh.get("alpha", 0.8)),
-                        color=_parse_color(sh.get("color"), (0.0, 0.0, 0.0)),
-                        diffuse=float(sh.get("diffuse", 15.0)),
-                        distance=float(sh.get("distance", 5.0)),
-                        angle=float(sh.get("angle", -45.0)),
-                    )
+                    anim_dur = style_cfg.get("anim_dur", 0.25)
+                    anim_dur_us = _to_us(float(anim_dur)) if isinstance(anim_dur, (int, float)) else str(anim_dur)
+                    if style_cfg.get("anim_in"):
+                        seg.add_animation(_resolve_enum(draft, ["TextIntro"], str(style_cfg["anim_in"])), duration=anim_dur_us)
+                    if style_cfg.get("anim_out"):
+                        seg.add_animation(_resolve_enum(draft, ["TextOutro"], str(style_cfg["anim_out"])), duration=anim_dur_us)
+                    if style_cfg.get("anim_loop"):
+                        seg.add_animation(_resolve_enum(draft, ["TextLoopAnim"], str(style_cfg["anim_loop"])))
+                    if seg_cfg.get("keyframes"):
+                        _apply_keyframes(draft, seg, seg_cfg["keyframes"])
 
-                bg_obj = None
-                if style_cfg.get("background"):
-                    bg = style_cfg["background"]
-                    bg_obj = draft.TextBackground(
-                        color=_color_to_hex(bg.get("color"), "#000000"),
-                        style=int(bg.get("style", 1)),
-                        alpha=float(bg.get("alpha", 0.75)),
-                        round_radius=float(bg.get("round_radius", 0.15)),
-                        height=float(bg.get("height", 0.14)),
-                        width=float(bg.get("width", 0.14)),
-                    )
+                    script.add_segment(seg, t_name)
+                    actual_max_end_us = max(actual_max_end_us, start_us + dur_us)
 
-                clip_settings = _build_clip_settings(draft, seg_cfg.get("clip"), seg_cfg.get("pos"))
-                seg = draft.TextSegment(
-                    text_body,
-                    draft.Timerange(start_us, dur_us),
-                    font=font_enum,
-                    style=text_style,
-                    border=border_obj,
-                    shadow=shadow_obj,
-                    background=bg_obj,
-                    clip_settings=clip_settings,
-                )
+            track_summaries.append({"type": t_type, "name": t_name, "segments": len(norm_segs)})
 
-                anim_dur = style_cfg.get("anim_dur", 0.25)
-                anim_dur_us = _to_us(float(anim_dur)) if isinstance(anim_dur, (int, float)) else str(anim_dur)
-                if style_cfg.get("anim_in"):
-                    seg.add_animation(_resolve_enum(draft, ["TextIntro"], str(style_cfg["anim_in"])), duration=anim_dur_us)
-                if style_cfg.get("anim_out"):
-                    seg.add_animation(_resolve_enum(draft, ["TextOutro"], str(style_cfg["anim_out"])), duration=anim_dur_us)
-                if style_cfg.get("anim_loop"):
-                    seg.add_animation(_resolve_enum(draft, ["TextLoopAnim"], str(style_cfg["anim_loop"])))
-                if seg_cfg.get("keyframes"):
-                    _apply_keyframes(draft, seg, seg_cfg["keyframes"])
+        effective_duration_us = int(getattr(script, "duration", 0) or 0) or actual_max_end_us
+        if actual_max_end_us > 0 and effective_duration_us != actual_max_end_us:
+            effective_duration_us = actual_max_end_us
 
-                script.add_segment(seg, t_name)
-
-        track_summaries.append({"type": t_type, "name": t_name, "segments": len(norm_segs)})
-
-    result: dict[str, Any] = {
-        "ok": True,
-        "dry_run": bool(args.dry_run),
-        "draft_name": draft_name,
-        "draft_dir": str(draft_dir),
-        "resolution": f"{width}x{height}",
-        "fps": fps,
-        "duration_sec": round(max_end_us / 1_000_000.0, 3),
-        "track_count": len(track_summaries),
-        "tracks": track_summaries,
-        "transitions_count": total_transitions,
-        "filters_count": total_filters,
-        "warnings": sorted(set(warnings)),
-    }
-    if subtitle_report is not None:
-        result["subtitle_report"] = subtitle_report
-    if leaders_report is not None:
-        result["leaders_report"] = leaders_report
-
-    if args.dry_run:
-        return result
-
-    script.save()
-
-    # Automatically run draft_tools.py sync-info & validate
-    draft_tools = Path(__file__).resolve().parent / "draft_tools.py"
-    if not args.skip_sync and draft_tools.exists():
-        sync_proc = subprocess.run(
-            [sys.executable, str(draft_tools), "--root", str(draft_root), "sync-info", str(draft_dir)],
-            capture_output=True,
-            text=True,
-        )
-        result["sync_info"] = {
-            "ok": sync_proc.returncode == 0,
-            "output": (sync_proc.stdout or sync_proc.stderr).strip(),
+        result: dict[str, Any] = {
+            "ok": True,
+            "dry_run": bool(args.dry_run),
+            "draft_name": draft_name,
+            "draft_dir": str(draft_dir),
+            "resolution": f"{width}x{height}",
+            "fps": fps,
+            "duration_sec": round(effective_duration_us / 1_000_000.0, 3),
+            "track_count": len(track_summaries),
+            "tracks": track_summaries,
+            "transitions_count": total_transitions,
+            "filters_count": total_filters,
+            "warnings": sorted(set(warnings)),
         }
-        if sync_proc.returncode != 0:
-            result["ok"] = False
+        if subtitle_report is not None:
+            result["subtitle_report"] = subtitle_report
+        if leaders_report is not None:
+            result["leaders_report"] = leaders_report
 
-    if not args.skip_validate and draft_tools.exists():
-        val_proc = subprocess.run(
-            [sys.executable, str(draft_tools), "--root", str(draft_root), "validate", str(draft_dir), "--json"],
-            capture_output=True,
-            text=True,
-        )
-        try:
-            result["validate"] = json.loads(val_proc.stdout)
-        except Exception:
-            result["validate"] = {"ok": val_proc.returncode == 0, "raw": (val_proc.stdout or val_proc.stderr).strip()}
-        if val_proc.returncode != 0:
-            result["ok"] = False
+        if args.dry_run:
+            return result
 
-    return result
+        assert stage_root is not None and stage_draft_dir is not None
+        script.save()
+
+        # Run sync-info & validate inside staging directory BEFORE publishing to draft_dir
+        draft_tools = Path(__file__).resolve().parent / "draft_tools.py"
+        if not args.skip_sync and draft_tools.exists():
+            sync_proc = subprocess.run(
+                [sys.executable, str(draft_tools), "--root", str(stage_root), "sync-info", str(stage_draft_dir)],
+                capture_output=True,
+                text=True,
+            )
+            result["sync_info"] = {
+                "ok": sync_proc.returncode == 0,
+                "output": (sync_proc.stdout or sync_proc.stderr).strip(),
+            }
+            if sync_proc.returncode != 0:
+                result["ok"] = False
+
+        if result["ok"] and not args.skip_validate and draft_tools.exists():
+            val_proc = subprocess.run(
+                [sys.executable, str(draft_tools), "--root", str(stage_root), "validate", str(stage_draft_dir), "--json"],
+                capture_output=True,
+                text=True,
+            )
+            try:
+                val_json = json.loads(val_proc.stdout)
+                if isinstance(val_json, dict):
+                    val_json["draft_dir"] = str(draft_dir)
+                result["validate"] = val_json
+            except Exception:
+                result["validate"] = {"ok": val_proc.returncode == 0, "raw": (val_proc.stdout or val_proc.stderr).strip()}
+            if val_proc.returncode != 0:
+                result["ok"] = False
+
+        if result["ok"]:
+            _atomic_publish_draft_dir(stage_draft_dir, draft_dir, allow_replace=args.allow_replace)
+        return result
+    finally:
+        if stage_root is not None and stage_root.exists():
+            shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
