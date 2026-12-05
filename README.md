@@ -6,7 +6,8 @@
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-black)](https://www.apple.com/macos/)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)](https://www.microsoft.com/windows)
 [![Python](https://img.shields.io/badge/python-3.12+-blue)](https://www.python.org/)
-[![JianYing Pro](https://img.shields.io/badge/JianYing%20Pro-11.8%2B-00d4aa)](https://www.capcut.cn/)
+[![JianYing Pro](https://img.shields.io/badge/JianYing%20Pro-11.8%2B%20%2F%2011.9%20Verified-00d4aa)](https://www.capcut.cn/)
+[![Release](https://img.shields.io/badge/Release-v1.7.1-orange)](https://github.com/SiLeDeAnSha/jianying-auto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -42,8 +43,9 @@ flowchart LR
 jianying-auto/
 ├── README.md                    # 项目总览与双平台使用文档
 ├── SKILL.md                     # Agent Skill 标准规约（Antigravity / Claude Code / Codex）
-├── install.sh                   # macOS 一键初始化脚本
-├── install.ps1                  # Windows PowerShell 一键初始化脚本
+├── requirements.lock.txt        # 依赖锁文件（固定已验证的 pyJianYingDraft 提交与核心库版本）
+├── install.sh                   # macOS 一键初始化脚本（按 lockfile 安装并链接 Skill）
+├── install.ps1                  # Windows PowerShell 一键初始化脚本（含 uiautomation）
 ├── LICENSE                      # MIT 协议
 ├── references/
 │   ├── plan-schema.md           # 声明式分镜 plan.json 规范（含字幕精修规则 & 领导排序红线）
@@ -53,16 +55,18 @@ jianying-auto/
 │   ├── ui-index.md              # 剪映专业版无障碍控件 ID 速查字典
 │   ├── windows-notes.md         # Windows 10/11 路径、Mac→Win11 渲染交接与 WinRT OCR 说明
 │   └── macos-pitfalls.md        # 转码、防抖余量、BGM 避让与口播粗剪避坑指南
-└── scripts/
-    ├── media_tools.py           # 零依赖视听分析 CLI（probe / contact-sheet / speech-pauses / detect-beats / duck-bgm / audit-color / dissect-ref / pick-cover）
-    ├── catalog_tools.py         # 素材语义建库、文配画自动匹配与《素材缺口补采清单》引擎（init / annotate / match）
-    ├── subtitle_tools.py        # 字幕精修引擎（本地专词库错别字纠错 + 单行字幕防折行自动拆句/缩字）
-    ├── build_from_plan.py       # 声明式分镜建稿器（JSON -> 草稿 + 字幕规则 + 领导排序红线校验 + 自动 sync-info & validate）
-    ├── plan_tools.py            # 单镜局部热替换与未使用备选素材推荐 CLI（list-shots / replace-shot / suggest-alternatives）
-    ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4 / check-leaders）
-    ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（16 个子命令，含 preview-frames / 鼠标位移哨兵 & WinRT OCR）
-    ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
-    └── check_env.py             # macOS & Windows 依赖自检、UI 控件冒烟检测（--ui-smoke）与草稿缓存盘点清理（--disk-audit）
+├── scripts/
+│   ├── media_tools.py           # 零依赖视听分析 CLI（probe / contact-sheet / speech-pauses / detect-beats / duck-bgm / audit-color / dissect-ref / pick-cover）
+│   ├── catalog_tools.py         # 素材语义建库、文配画自动匹配与《素材缺口补采清单》引擎（init / annotate / match）
+│   ├── subtitle_tools.py        # 字幕精修引擎（本地专词库错别字纠错 + 整数毫秒时间窗无越界拆句/缩字）
+│   ├── build_from_plan.py       # 声明式分镜原子建稿器（JSON -> 临时目录校验 -> 原子发布/失败回滚 + 领导完整职务红线）
+│   ├── plan_tools.py            # 单镜局部热替换（保护共享别名）与未使用备选素材推荐 CLI
+│   ├── draft_tools.py           # 跨平台草稿工具（sync-info / validate / inspect / search-enum / remap-paths / pack-draft / qc-mp4 / check-leaders）
+│   ├── jianying_ui.py           # 跨平台零 Token 本地 UI 桥接 CLI（17 个子命令，含声明式 batch、跨进程防抢屏锁、双后端导出保护 & WinRT OCR）
+│   ├── win_ocr.ps1              # Windows 11 原生离线 WinRT OCR 坐标引擎（适配剪映 11.9+ Qt6Quick）
+│   └── check_env.py             # 双平台环境与加载路径自检、UI 冒烟（--ui-smoke）与跨草稿安全缓存盘点清理（--disk-audit / --prune-cache）
+└── tests/
+    └── test_regression_all.py   # 15 项全链路回归测试（临时草稿根 + FFmpeg 合成媒体 + 符号链接 + Mock UI，macOS/Win11 双端通过）
 ```
 
 ---
@@ -101,7 +105,31 @@ cd jianying-auto
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-> **提示**：Windows 上即使暂未安装 `cua-driver`，第 1 层离线写草稿与 `export --backend pyjianying`（基于 `uiautomation`）也可直接工作；安装 `cua-driver` 后即可解锁全部 15 个 UI 子命令。
+> **提示**：
+> - `install.sh` 与 `install.ps1` 均默认按 `requirements.lock.txt` 固定安装已验证版本的 `pyJianYingDraft 0.3.1`（精确提交 `1e228479dda361e312e85f6037002346cf6dca9a`）与多媒体依赖；运行 `python scripts/check_env.py` 可直接确认当前实际加载的脚本路径、Skill 目录与 Python 环境。
+> - Windows 上即使暂未安装 `cua-driver`，第 1 层离线写草稿与 `export --backend pyjianying`（基于 `uiautomation`，需本地交互桌面 Session 1）也可直接工作；安装 `cua-driver` 后即可解锁全部 UI 子命令及 SSH 远程操控。
+
+### 环境自检与回归测试
+
+```bash
+# 1) 查看当前生效的脚本路径、依赖版本与草稿目录
+.venv/bin/python scripts/check_env.py          # Windows: .\.venv\Scripts\python.exe scripts\check_env.py
+
+# 2) 运行 15 项全链路回归测试（仅使用临时目录与 FFmpeg 合成媒体，不碰正式草稿）
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+---
+
+## 工程级安全护栏（v1.7.x）
+
+| 保护领域 | 关键机制 |
+|---|---|
+| **草稿原子发布与回滚** | `build_from_plan.py` 拒绝路径逃逸与草稿根内符号链接别名；先在同盘隐藏临时目录完成素材检查、建稿、`sync-info`、`validate` 全部通过后再原子替换；覆盖失败保留旧稿，新建失败自动清理可同名重试 |
+| **迁移 / 打包 / 缓存防误删** | `remap-paths` 与 `pack-draft` 拒绝同目录、彼此嵌套及符号链接等价路径；`remap-paths --in-place --check-exists` 写前内存校验（失败零字节写入）；`pack-draft` 覆盖主草稿及 `Timelines/**` 全部子时间线引用；`check_env.py --prune-cache` 先全局预扫所有兄弟草稿引用，严禁删掉其他草稿正在使用的 `Resources` 文件并如实报告删除失败 |
+| **跨进程防抢屏与跨草稿锁** | 默认后台静默，未传 `--allow-foreground` 硬拒绝 `bring_to_front`；前台操作中途切屏或鼠标移动 `> 40px` 立刻停手保存 `batch` 断点并落盘跨进程锁 `jianying_ui_focus_paused.lock`，未显式传 `--resume-focus` 绝不再切回前景；`batch --resume` 强校验草稿名、完整片段集与 `total_tc`，切错草稿零写入 |
+| **成片导出防覆盖与校验** | 导出前原子备份已有 MP4；点击失败、超时（即使生成残缺文件）、损坏或分辨率/帧率不符时无条件回滚恢复旧成片；兼容 macOS 剪映 11.9 后台预渲染原子 `rename`（`ctime` 新鲜度校验）；Windows WinRT OCR 采用导出前快照与严格文件名正则匹配，拒绝认领相似名称视频；双后端均支持 `--dry-run` |
+| **质检与内容合规** | `validate` 严查悬挂 `material_id`、负起点、零时长、缺失素材及双明文稿不一致；`check-leaders` 与建稿按完整职务字段（含换行拼接）校验领导称谓；`qc-mp4` 如实上报 FFmpeg/ffprobe 失败并捕获持续至 EOF 的片尾定格帧 |
 
 ---
 
@@ -166,24 +194,26 @@ python scripts/draft_tools.py inspect
 
 ### 3. 跨平台零 Token 本地 UI 桥接：`scripts/jianying_ui.py`
 
-> **Focus-Guard 前台让权哨兵（默认开启）**：仅在明确传入 `--allow-foreground` 时于启动瞬间激活一次剪映；此后每步操作前均实时校验前台归属（macOS 走 `lsappinfo` ~16ms；Windows 本地走 Win32 ~1ms，SSH Session 0 自动回退 `cua-driver` `z_index`）。一旦你切离剪映（例如切回聊天窗口打字），脚本立刻暂停让权并返回退出码 `2`（`"reason": "user_left_foreground"`），绝不强行抢回焦点。所有子命令均返回单条结构化 JSON，并自动清理突发的版本更新/公告浮窗。
+> **Focus-Guard 跨进程防抢屏哨兵（默认开启）**：常规读/控（`status` / `open` / `inspect-ui` / `zoom-fit` / `seek`）走后台投递，不抢焦点；未传 `--allow-foreground` 时硬拒绝 `bring_to_front`。授权前台操作后，每步前均实时校验前台归属与鼠标漂移（`> 40px`）：一旦你切离剪映或手动挪鼠标，脚本立刻暂停让权、保存 `batch` 断点、写入跨进程锁 `jianying_ui_focus_paused.lock` 并返回退出码 `2`。锁生效期间即使切回剪映也不会继续发前台输入，必须用户确认后显式传入 `--resume-focus` 才解锁续跑。
 
 | 子命令 | 说明 | 示例 |
 |---|---|---|
 | `status` | 查剪映进程、当前阶段与首页可见草稿 | `python scripts/jianying_ui.py status` |
 | `restart` | 优雅退出并重启剪映刷新新草稿列表 | `python scripts/jianying_ui.py restart` |
 | `open <草稿名>` | 从首页打开指定草稿进入编辑界面 | `python scripts/jianying_ui.py open "我的草稿"` |
+| `hide` / `show` | 将剪映移入后台虚拟屏 / 拉回主屏（macOS） | `python scripts/jianying_ui.py --allow-foreground hide` |
 | `stop` | 优雅退出剪映并清理会话 | `python scripts/jianying_ui.py stop` |
 | `inspect-ui` | 零截图实时扫描顶栏/左区/右区（含输入框槽位）/时间轴/导出弹窗控件 ID | `python scripts/jianying_ui.py inspect-ui --region all` |
-| `zoom-fit` | 一键缩放时间轴至全景（优先发原生 `Shift+Z` 快捷键，失败再回退工具栏按钮） | `python scripts/jianying_ui.py zoom-fit` |
-| `seek` | 播放头精准卡点（按秒数/时间码闭环校准，或按片段起止边缘） | `python scripts/jianying_ui.py seek --to 2.5` / `--clip clip2.mp4 --edge start` |
+| `zoom-fit` | 一键缩放时间轴至全景（后台投递不抢屏） | `python scripts/jianying_ui.py zoom-fit` |
+| `seek` | 播放头精准卡点（按秒数/时间码或片段起止边缘闭环校准，误差 `> 0.25s` 报错） | `python scripts/jianying_ui.py seek --to 2.5` / `--clip clip2.mp4 --edge start` |
 | `preview-frames` | 自动跳转关键时间点截取剪映预览画布并拼接视觉质检总图（支持 `--times` 或 `--count` 均分抽点） | `python scripts/jianying_ui.py preview-frames -o preview.png --count 8` |
-| `add-resource` | 全能在线资源库添加（自动翻页 `>>`/`<<`、下载、过滤空名功能弹窗、读取预览栏 `不可商用` 非阻断提醒、支持 `--at` / `--at-clip` 卡点） | `python scripts/jianying_ui.py add-resource --tab 音频 --category 音效库 --name "唰" --at 2.5` |
-| `stabilize` | 支持单片段或 `--clips` / `--exclude` 一次性 `Cmd/Ctrl+点击` 批量多选并幂等开启原生 AI 防抖（`--state on\|off\|toggle`） | `python scripts/jianying_ui.py --allow-foreground stabilize --clips all --exclude "0092,C0024" --state on` |
+| `add-resource` | 全能在线资源库添加（自动翻页、下载、读取预览栏全品类 `不可商用` 非阻断 OCR 提醒、支持 `--at` / `--at-clip` 卡点） | `python scripts/jianying_ui.py add-resource --tab 音频 --category 音效库 --name "唰" --at 2.5` |
+| `stabilize` | 支持单片段或 `--clips` / `--exclude` 一次性批量多选并幂等开启原生 AI 防抖（`--state on\|off\|toggle`） | `python scripts/jianying_ui.py --allow-foreground stabilize --clips all --exclude "0092,C0024" --state on` |
 | `toggle-panel` | 通用右侧属性面板开关与下拉选择（支持 `--panel screen\|audio\|speed\|adjust`、`--clips` 批量多选、PNG 青色复选框幂等防反关；Windows 11.9+ 自动走 WinRT OCR 中文匹配） | `python scripts/jianying_ui.py --allow-foreground toggle-panel --panel audio --clip "C0024" --group automationdenoiseSwitch --state on` |
-| `set-param` | 通过 SpinBox 数字输入框直填精确数值（严禁点 `▲/▼` 步进或拖滑块；支持 `--clips` 批量直填、Windows WinRT OCR 定位与 `--verify` 回读校验） | `python scripts/jianying_ui.py --allow-foreground set-param --panel audio --clip "C0024" --slot 1 --value 0.1` |
+| `set-param` | 剪贴板安全探焦粘贴直填精确数值并恢复原剪贴板（支持负数与 `--clips` 批量直填、Windows WinRT OCR 定位与 `--verify` 回读校验） | `python scripts/jianying_ui.py --allow-foreground set-param --panel audio --clip "C0024" --slot 1 --value 0.1` |
 | `auto-captions` | 打开「字幕 → 识别字幕」并触发智能识别 | `python scripts/jianying_ui.py auto-captions` |
-| `export` | 设置分辨率/帧率（`480p`~`4k`、`24`~`120fps`）、监控出片并 `ffprobe` 校验；Windows 支持 `--backend auto\|cua\|pyjianying` | `python scripts/jianying_ui.py --allow-foreground export --res 4k --fps 60 --output-dir ./out --quit-after` |
+| `batch` | 声明式 JSON 单进程批处理（支持 `--dry-run`、`--resume`、`--checkpoint`、`ops_hash` 校验与跨草稿身份锁，适合 2 步以上 UI 任务） | `python scripts/jianying_ui.py --allow-foreground batch --ops ops.json` / `--resume --resume-focus` |
+| `export` | 设置分辨率/帧率（`480p`~`4k`、`24`~`120fps`）、原子备份旧片、监控完成信号并 `ffprobe` 核验；双后端支持 `--dry-run` 与 `--backend auto\|cua\|pyjianying` | `python scripts/jianying_ui.py --allow-foreground export --res 1080p --fps 30 --output-dir ./out --close-after` |
 
 ---
 
