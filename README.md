@@ -7,7 +7,7 @@
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)](https://www.microsoft.com/windows)
 [![Python](https://img.shields.io/badge/python-3.12+-blue)](https://www.python.org/)
 [![JianYing Pro](https://img.shields.io/badge/JianYing%20Pro-11.8%2B%20%2F%2011.9%20Verified-00d4aa)](https://www.capcut.cn/)
-[![Release](https://img.shields.io/badge/Release-v1.8.0-orange)](https://github.com/SiLeDeAnSha/jianying-auto/releases)
+[![Release](https://img.shields.io/badge/Release-v1.8.1-orange)](https://github.com/SiLeDeAnSha/jianying-auto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -121,20 +121,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 # 1) 查看当前生效的脚本路径、依赖版本与草稿目录
 .venv/bin/python scripts/check_env.py          # Windows: .\.venv\Scripts\python.exe scripts\check_env.py
 
-# 2) 运行 16 项全链路回归测试（仅使用临时目录与 FFmpeg 合成媒体，不碰正式草稿）
+# 2) 运行 17 项全链路回归测试（仅使用临时目录与 FFmpeg 合成媒体，不碰正式草稿）
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 ---
 
-## 工程级安全护栏（v1.7.x）
+## 工程级安全护栏（v1.8.x）
 
 | 保护领域 | 关键机制 |
 |---|---|
 | **草稿原子发布与回滚** | `build_from_plan.py` 拒绝路径逃逸与草稿根内符号链接别名；先在同盘隐藏临时目录完成素材检查、建稿、`sync-info`、`validate` 全部通过后再原子替换；覆盖失败保留旧稿，新建失败自动清理可同名重试 |
 | **迁移 / 打包 / 缓存防误删** | `remap-paths` 与 `pack-draft` 拒绝同目录、彼此嵌套及符号链接等价路径；`remap-paths --in-place --check-exists` 写前内存校验（失败零字节写入）；`pack-draft` 覆盖主草稿及 `Timelines/**` 全部子时间线引用；`check_env.py --prune-cache` 先全局预扫所有兄弟草稿引用，严禁删掉其他草稿正在使用的 `Resources` 文件并如实报告删除失败 |
 | **跨进程防抢屏与跨草稿锁** | 默认后台静默，未传 `--allow-foreground` 硬拒绝 `bring_to_front`；前台操作中途切屏或鼠标移动 `> 40px` 立刻停手保存 `batch` 断点并落盘跨进程锁 `jianying_ui_focus_paused.lock`，未显式传 `--resume-focus` 绝不再切回前景；`batch --resume` 强校验草稿名、完整片段集与 `total_tc`，切错草稿零写入 |
-| **成片导出防覆盖与校验** | 导出前原子备份已有 MP4；点击失败、超时（即使生成残缺文件）、损坏或分辨率/帧率不符时无条件回滚恢复旧成片；兼容 macOS 剪映 11.9 后台预渲染原子 `rename`（`ctime` 新鲜度校验）；Windows WinRT OCR 采用导出前快照与严格文件名正则匹配，拒绝认领相似名称视频；双后端均支持 `--dry-run` |
+| **成片导出防覆盖与校验** | 导出前原子备份已有 MP4；导出参数与目标值一致时幂等跳过下拉点击；自动确认 AI 超清/降噪触发的「当前有任务执行中 → 继续导出」模态框；长耗时轮询遇 `cua-driver` socket 瞬断自动重连；点击失败、超时（即使生成残缺文件）、损坏或分辨率/帧率不符时无条件回滚恢复旧成片；兼容 macOS / Windows 剪映 11.9 后台预渲染原子 `rename`；`preview-frames` 自动裁切竖屏左右黑边提升预览清晰度 |
 | **质检与内容合规** | `validate` 严查悬挂 `material_id`、负起点、零时长、缺失素材及双明文稿不一致；`check-leaders` 与建稿按完整职务字段（含换行拼接）校验领导称谓；`qc-mp4` 如实上报 FFmpeg/ffprobe 失败并捕获持续至 EOF 的片尾定格帧 |
 
 ---

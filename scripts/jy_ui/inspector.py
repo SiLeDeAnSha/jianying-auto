@@ -74,10 +74,11 @@ WIN_GROUP_LABELS: dict[str, tuple[str, ...]] = {
     "automationvocalbeautifygroup": ("人声美化",),
     "automationsoundseparationview": ("声音分离",),
     "automationintelligentqualitygroup": ("一键画质提升", "智能画质"),
-    "automationqualityenhancegroup": ("画质增强",),
-    "automationsuperresolutiongroup": ("超清画质",),
+    "automationqualityenhancegroup": ("超清画质", "画质增强"),
+    "automationsuperresolutiongroup": ("补分辨率", "超清画质"),
     "automationvideonoisereductiongroup": ("画面降噪",),
-    "automationvideosmartcomplementframegroup": ("智能补帧",),
+    "automationvideosmartcomplementframegroup": ("AI补帧", "智能补帧"),
+    "automationsmartrelightsettings": ("智能打光", "重新打光"),
     "automationdeflickgroup": ("消除频闪",),
     "automationsmartmotion": ("运动模糊", "智能运动"),
     "automationoutlinegroup": ("描边",),
@@ -263,7 +264,7 @@ def _resolve_checkbox_click_candidates(
     raw_x: list[float] = []
     if aligned_x_off is not None:
         raw_x.append(aligned_x_off)
-    for fallback_x in (14.0, 22.0, 28.0):
+    for fallback_x in (6.0, 14.0, 22.0, 28.0):
         if all(abs(fallback_x - x) >= 3.5 for x in raw_x):
             raw_x.append(fallback_x)
     return [(x, 0.0) for x in raw_x], aligned_x_off
@@ -412,7 +413,7 @@ def _toggle_right_panel_group(
             cyan_centroid=cyan_centroid,
         )
         achieved = False
-        for try_idx, (cand_x_off, cand_y_off) in enumerate(candidates[:3]):
+        for try_idx, (cand_x_off, cand_y_off) in enumerate(candidates[:4]):
             click_x_off, click_y_off = cand_x_off, cand_y_off
             click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=click_x_off, y_offset_pt=click_y_off, delivery_mode=click_mode)
             time.sleep(0.65)

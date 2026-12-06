@@ -341,6 +341,65 @@ RES_LABELS = {
 
 FPS_LABELS = {"24", "25", "29.97", "30", "50", "59.94", "60", "120"}
 
+def _is_transient_cua_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "connection refused",
+            "os error 61",
+            "broken pipe",
+            "daemon request",
+            "connection reset",
+            "timed out",
+        )
+    )
+
+
+def _read_combobox_current_value(exp_state: dict[str, Any], trigger_obs: dict[str, Any]) -> str | None:
+    """Best-effort read of the currently selected value displayed inside a Qt ComboBox."""
+    for key in ("value", "text", "title"):
+        v = trigger_obs.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    tf = trigger_obs.get("frame") or {}
+    tx, ty, tw, th = float(tf.get("x") or 0), float(tf.get("y") or 0), float(tf.get("w") or 0), float(tf.get("h") or 0)
+    if tw <= 0 or th <= 0:
+        return None
+    target_lbl = str(trigger_obs.get("label") or "")
+    for pool_key in ("observations", "elements"):
+        for item in exp_state.get(pool_key) or []:
+            if item is trigger_obs:
+                continue
+            lbl = str(item.get("label") or "").strip()
+            val = str(item.get("value") or item.get("title") or "").strip()
+            if lbl == target_lbl and not val:
+                continue
+            f = item.get("frame") or {}
+            cx = float(f.get("x") or 0) + float(f.get("w") or 0) / 2.0
+            cy = float(f.get("y") or 0) + float(f.get("h") or 0) / 2.0
+            if (tx - 6.0) <= cx <= (tx + tw + 6.0) and (ty - 4.0) <= cy <= (ty + th + 4.0):
+                cand = val or lbl
+                if cand and cand != target_lbl:
+                    return cand
+    return None
+
+
+def _combobox_value_matches(current_val: str | None, expected: str) -> bool:
+    if not current_val:
+        return False
+    cur = re.sub(r"\s+", "", current_val).lower()
+    exp = re.sub(r"\s+", "", expected).lower()
+    if cur == exp:
+        return True
+    # Match numeric FPS like "30fps" / "30帧" against "30"
+    if exp.replace(".", "", 1).isdigit():
+        m = re.match(r"^(\d+(?:\.\d+)?)(?:fps|帧)?$", cur)
+        if m and m.group(1) == exp:
+            return True
+    return False
+
+
 def _select_combobox_popup_option(
     pid: int,
     parent_win: dict[str, Any],
@@ -348,45 +407,48 @@ def _select_combobox_popup_option(
     option_label: str,
 ) -> str:
     """Click a Qt ComboBox in parent_win (foreground), locate its layer-8 popup, and click option_label."""
-    ensure_jianying_frontmost(pid, stage=f"combobox:{option_label}", settle=0.35)
-    # Explicitly raise parent_win (e.g. Export dialog) above the main editor window before clicking
-    cua_call("bring_to_front", {"pid": pid, "window_id": parent_win["window_id"]}, allow_fail=True)
-    time.sleep(0.25)
-    # Refresh parent_win bounds after frontmost activation in case window moved/re-appeared
-    refreshed = next((w for w in list_jianying_windows(pid) if w["window_id"] == parent_win["window_id"]), None)
-    if refreshed:
-        parent_win = refreshed
-    known_onscreen_ids = {
-        w["window_id"]
-        for w in list_jianying_windows(pid)
-        if w.get("is_on_screen") or (not core.IS_WIN and w.get("layer", 0) == 0)
-    }
-    known_onscreen_ids.add(parent_win["window_id"])
-    click_frame_center(pid, parent_win, trigger_frame, delivery_mode="foreground")
-    deadline = time.time() + 4.0
     popup_win = None
     popup_state = None
-    while time.time() < deadline:
-        time.sleep(0.35)
-        for w in list_jianying_windows(pid):
-            wb = w.get("bounds") or {}
-            w_w = wb.get("width", 0)
-            w_h = wb.get("height", 0)
-            if (
-                w["window_id"] not in known_onscreen_ids
-                and w.get("is_on_screen")
-                and w_h >= 40
-                and w_w >= 60
-                and (core.IS_WIN or (w.get("layer", 0) > 0 and w_w <= 600))
-            ):
-                pst = cua_call(
-                    "get_window_state",
-                    {"pid": pid, "window_id": w["window_id"], "tree_format": "elements", "include_screenshot": False},
-                    allow_fail=True,
-                )
-                if pst.get("observations"):
-                    popup_win, popup_state = w, pst
-                    break
+    for attempt in range(2):
+        ensure_jianying_frontmost(pid, stage=f"combobox:{option_label}", settle=0.35)
+        # Explicitly raise parent_win (e.g. Export dialog) above the main editor window before clicking
+        cua_call("bring_to_front", {"pid": pid, "window_id": parent_win["window_id"]}, allow_fail=True)
+        time.sleep(0.25 if attempt == 0 else 0.45)
+        # Refresh parent_win bounds after frontmost activation in case window moved/re-appeared
+        refreshed = next((w for w in list_jianying_windows(pid) if w["window_id"] == parent_win["window_id"]), None)
+        if refreshed:
+            parent_win = refreshed
+        known_onscreen_ids = {
+            w["window_id"]
+            for w in list_jianying_windows(pid)
+            if w.get("is_on_screen") or (not core.IS_WIN and w.get("layer", 0) == 0)
+        }
+        known_onscreen_ids.add(parent_win["window_id"])
+        click_frame_center(pid, parent_win, trigger_frame, delivery_mode="foreground")
+        deadline = time.time() + (3.2 if attempt == 0 else 4.0)
+        while time.time() < deadline:
+            time.sleep(0.35)
+            for w in list_jianying_windows(pid):
+                wb = w.get("bounds") or {}
+                w_w = wb.get("width", 0)
+                w_h = wb.get("height", 0)
+                if (
+                    w["window_id"] not in known_onscreen_ids
+                    and w.get("is_on_screen")
+                    and w_h >= 40
+                    and w_w >= 60
+                    and (core.IS_WIN or (w.get("layer", 0) > 0 and w_w <= 600))
+                ):
+                    pst = cua_call(
+                        "get_window_state",
+                        {"pid": pid, "window_id": w["window_id"], "tree_format": "elements", "include_screenshot": False},
+                        allow_fail=True,
+                    )
+                    if pst.get("observations"):
+                        popup_win, popup_state = w, pst
+                        break
+            if popup_win:
+                break
         if popup_win:
             break
 
@@ -547,15 +609,23 @@ def cmd_export(args: argparse.Namespace) -> int:
         res_obs = next((o for o in (exp_state.get("observations") or []) if o.get("label") == "ExportSharpnessInput"), None)
         if not res_obs:
             raise UIError("ExportSharpnessInput not found in Export dialog")
-        applied_res = _select_combobox_popup_option(pid, exp_win, res_obs["frame"], res_target)
-        exp_state = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False})
+        cur_res = _read_combobox_current_value(exp_state, res_obs)
+        if _combobox_value_matches(cur_res, res_target):
+            applied_res = res_target
+        else:
+            applied_res = _select_combobox_popup_option(pid, exp_win, res_obs["frame"], res_target)
+            exp_state = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False})
 
     if args.fps and ("FrameRateInput" in obs_labels or not core.IS_WIN):
         fps_obs = next((o for o in (exp_state.get("observations") or []) if o.get("label") == "FrameRateInput"), None)
         if not fps_obs:
             raise UIError("FrameRateInput not found in Export dialog")
-        applied_fps = _select_combobox_popup_option(pid, exp_win, fps_obs["frame"], args.fps)
-        exp_state = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False})
+        cur_fps = _read_combobox_current_value(exp_state, fps_obs)
+        if _combobox_value_matches(cur_fps, args.fps):
+            applied_fps = args.fps
+        else:
+            applied_fps = _select_combobox_popup_option(pid, exp_win, fps_obs["frame"], args.fps)
+            exp_state = cua_call("get_window_state", {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False})
 
     detected_out = _extract_export_path(exp_state)
     elements = exp_state.get("elements") or []
@@ -612,9 +682,22 @@ def cmd_export(args: argparse.Namespace) -> int:
                 done_polls = 0
                 close_ocr = None
                 deadline = time.time() + args.timeout
+                transient_errs_win = 0
                 while time.time() < deadline:
                     time.sleep(1.5)
-                    _, cur_items, _ = _win_ocr_window(pid, exp_win["window_id"])
+                    try:
+                        _, cur_items, _ = _win_ocr_window(pid, exp_win["window_id"])
+                        transient_errs_win = 0
+                    except UIError as exc:
+                        if _is_transient_cua_error(exc) and transient_errs_win < 8:
+                            transient_errs_win += 1
+                            try:
+                                ensure_cua_daemon()
+                            except Exception:
+                                pass
+                            time.sleep(1.0)
+                            continue
+                        raise
                     texts = [it["text"] for it in cur_items]
                     found_mp4 = _find_new_win_export_mp4(
                         search_dirs,
@@ -691,12 +774,67 @@ def cmd_export(args: argparse.Namespace) -> int:
     backup_out = _backup_existing_output(detected_out)
     t0 = time.time()
     done_close_btn = None
+    handled_confirm_wids: set[int] = set()
     try:
         click_frame_center(pid, exp_win, ok_btn["frame"], delivery_mode="background")
 
         deadline = time.time() + args.timeout
+        transient_errs = 0
         while time.time() < deadline:
             time.sleep(1.0)
+            # Auto-confirm JianYing's "当前有任务执行中 -> 继续导出" modal (triggered after enabling AI Super-Resolution)
+            try:
+                cur_wins = list_jianying_windows(pid)
+                transient_errs = 0
+            except UIError as exc:
+                if _is_transient_cua_error(exc) and transient_errs < 8:
+                    transient_errs += 1
+                    try:
+                        ensure_cua_daemon()
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+                    continue
+                raise
+            for w_pop in cur_wins:
+                pwid = int(w_pop.get("window_id") or 0)
+                if not pwid or pwid == exp_win["window_id"] or pwid in handled_confirm_wids:
+                    continue
+                pb = w_pop.get("bounds") or {}
+                pw, ph = float(pb.get("width") or 0), float(pb.get("height") or 0)
+                ptitle = (w_pop.get("title") or "").strip()
+                if int(w_pop.get("layer") or 0) >= 8 and not ptitle and 260 <= pw <= 520 and 100 <= ph <= 240:
+                    pst = cua_call(
+                        "get_window_state",
+                        {"pid": pid, "window_id": pwid, "tree_format": "elements", "include_screenshot": False},
+                        allow_fail=True,
+                    )
+                    pels = pst.get("elements") or []
+                    pobs = pst.get("observations") or []
+                    all_txt = " ".join(str(x.get("label") or x.get("title") or x.get("value") or "") for x in (pels + pobs))
+                    cont_btn = next(
+                        (
+                            e for e in pels
+                            if any(k in str(e.get("label") or e.get("title") or "") for k in ("继续导出", "仍然导出", "confirm", "Confirm", "OkBtn"))
+                        ),
+                        None,
+                    )
+                    if cont_btn and cont_btn.get("frame"):
+                        click_frame_center(pid, w_pop, cont_btn["frame"], delivery_mode="foreground")
+                        handled_confirm_wids.add(pwid)
+                        time.sleep(0.6)
+                    elif ("继续导出" in all_txt or "任务执行中" in all_txt) or (not pels and 310 <= pw <= 420 and 120 <= ph <= 185):
+                        # Fallback to bottom-right cyan "继续导出" button on Qt modal without exposed AX labels
+                        cx_rel = round(pw * 0.85, 1)
+                        cy_rel = round(ph * 0.81, 1)
+                        cua_call(
+                            "click",
+                            {"pid": pid, "window_id": pwid, "x": cx_rel, "y": cy_rel, "delivery_mode": "foreground"},
+                            allow_fail=True,
+                        )
+                        handled_confirm_wids.add(pwid)
+                        time.sleep(0.6)
+
             est_now = cua_call(
                 "get_window_state",
                 {"pid": pid, "window_id": exp_win["window_id"], "tree_format": "elements", "include_screenshot": False},

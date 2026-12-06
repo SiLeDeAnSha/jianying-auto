@@ -282,6 +282,7 @@ def _dispatch_batch_step(step: dict[str, Any], default_wait: float = 25.0) -> di
                 crop_h=float(step.get("crop_h", 0.44)),
                 keep_frames_dir=step.get("keep_frames_dir"),
                 no_labels=bool(step.get("no_labels", False)),
+                no_auto_trim=bool(step.get("no_auto_trim", False)),
                 draft=step.get("draft"),
                 wait=wait,
             ))
@@ -566,6 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--crop-h", type=float, default=0.44, help="Preview canvas crop height ratio (default: 0.44).")
     p_pf.add_argument("--keep-frames-dir", help="Optional directory to also save individual captured frames.")
     p_pf.add_argument("--no-labels", action="store_true", help="Skip timestamp label overlays.")
+    p_pf.add_argument("--no-auto-trim", action="store_true", help="Disable automatic portrait pillarbox trimming on preview canvas.")
     p_pf.add_argument("--draft", help="Optional draft name to open first.")
     p_pf.add_argument("--wait", type=float, default=25.0)
     p_pf.set_defaults(func=cmd_preview_frames)

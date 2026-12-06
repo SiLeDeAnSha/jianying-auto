@@ -32,11 +32,11 @@
 |---|---|---|---|
 | 原生 AI 防抖 | `screen` | `automationantiShakingGroup` | `automationantiShakingTypeSelector` |
 | 智能画质 / 一键画质提升 | `screen` | `automationintelligentQualityGroup` | — |
-| 画质增强 | `screen` | `automationqualityEnhanceGroup` | `automationqualityEnhanceLevelSeletor` |
-| 超清画质 | `screen` | `automationsuperResolutionGroup` | `automationsuperResolutionModeSeletor` |
+| 超清画质（旧版“画质增强”） | `screen` | `automationqualityEnhanceGroup` | `automationqualityEnhanceLevelSeletor` |
+| 补分辨率（旧版“超清画质”） | `screen` | `automationsuperResolutionGroup` | `automationsuperResolutionModeSeletor` |
 | 画面降噪 | `screen` | `automationvideoNoiseReductionGroup` | `automationnoiseReductionLevelSeletor` / `automationnoiseReductionModelSeletor` |
-| 智能补帧 | `screen` | `automationvideoSmartComplementFrameGroup` | `automationsmartCompleteFrameFpsSeletor` / `automationsmartCompleteModelSeletor` |
-| 重新打光 | `screen` | `automationsmartRelightSettings` | — |
+| AI 补帧 / 智能补帧 | `screen` | `automationvideoSmartComplementFrameGroup` | `automationsmartCompleteFrameFpsSeletor` / `automationsmartCompleteModelSeletor` |
+| 智能打光 / 重新打光 | `screen` | `automationsmartRelightSettings` | — |
 | 消除频闪 | `screen` | `automationdeflickGroup` | `automationdeflickerModeSelector` |
 | 智能运动 / 运动模糊 | `screen` | `automationsmartMotion` | `automationmotionBlurDirectionSelector` / `automationmotionBlurTimesSelector` |
 | 智能扩图 / 目标锁定 / 智能构图 | `screen` | `automationoutpaintingGroup` / `automationobjectLockedGroup` / `automationsmartCropSettingsGroup` | `automationcropStableSelector` / `automationcropTrackingSpeedSelector` |

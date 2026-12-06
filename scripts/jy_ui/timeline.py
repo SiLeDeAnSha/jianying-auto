@@ -518,6 +518,90 @@ def _overlay_preview_labels(img_path: Path, labels: list[str], cols: int, tile_w
     except Exception:
         return False
 
+def _detect_player_content_box(
+    raw_shot: Path,
+    cx: int,
+    cy: int,
+    cw: int,
+    ch: int,
+) -> tuple[int, int, int, int, bool]:
+    """Detect and trim uniform dark pillarbox bars around portrait/narrow video inside JianYing's 16:9 player."""
+    try:
+        from PIL import Image
+        im = Image.open(raw_shot).convert("RGB")
+        iw, ih = im.size
+        x0 = max(0, min(iw - 1, cx))
+        y0 = max(0, min(ih - 1, cy))
+        x1 = max(x0 + 1, min(iw, cx + cw))
+        y1 = max(y0 + 1, min(ih, cy + ch))
+        sub = im.crop((x0, y0, x1, y1))
+        sw, sh = sub.size
+        if sw < 96 or sh < 96:
+            return cx, cy, cw, ch, False
+
+        # Skip top ~10% player title header and bottom ~4% chrome when detecting vertical video pillars
+        y_top = int(sh * 0.10)
+        y_bot = max(y_top + 16, int(sh * 0.96))
+        px = sub.load()
+        step_y = max(1, (y_bot - y_top) // 64)
+        sample_ys = list(range(y_top, y_bot, step_y))
+
+        # Reference background RGB from left/right pillar edges
+        ref_cols = [4, 8, sw - 5, sw - 9]
+        ref_vals = []
+        for rx in ref_cols:
+            if 0 <= rx < sw:
+                for ry in sample_ys[::4]:
+                    r, g, b = px[rx, ry]
+                    if max(r, g, b) < 60:
+                        ref_vals.append((r, g, b))
+        if not ref_vals:
+            return cx, cy, cw, ch, False
+        bg_r = sum(v[0] for v in ref_vals) / len(ref_vals)
+        bg_g = sum(v[1] for v in ref_vals) / len(ref_vals)
+        bg_b = sum(v[2] for v in ref_vals) / len(ref_vals)
+
+        def _is_pillar_col(x: int) -> bool:
+            non_bg = 0
+            for ry in sample_ys:
+                r, g, b = px[x, ry]
+                if abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b) > 28:
+                    non_bg += 1
+            return non_bg <= max(2, int(len(sample_ys) * 0.06))
+
+        left = 0
+        while left < sw // 2 and _is_pillar_col(left):
+            left += 1
+        right = sw - 1
+        while right > sw // 2 and _is_pillar_col(right):
+            right -= 1
+
+        content_w = right - left + 1
+        ratio = content_w / float(sw)
+        # Only trim when clearly pillarboxed (e.g., 9:16 portrait canvas occupying ~22%–82% of player width)
+        if 0.18 <= ratio <= 0.84 and left >= 16 and (sw - 1 - right) >= 16:
+            pad_x = 4
+            nx = x0 + max(0, left - pad_x)
+            nw = min(iw - nx, content_w + pad_x * 2)
+            # Also trim top dark title strip if present
+            top_trim = y_top
+            while top_trim > 0:
+                non_bg_row = 0
+                for rx in range(max(0, left), min(sw, right + 1), max(1, content_w // 32)):
+                    r, g, b = px[rx, top_trim]
+                    if abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b) > 28:
+                        non_bg_row += 1
+                if non_bg_row <= 2:
+                    break
+                top_trim -= 1
+            ny = y0 + max(0, top_trim)
+            nh = max(64, (y1 - ny))
+            return nx, ny, max(64, nw), nh, True
+        return cx, cy, cw, ch, False
+    except Exception:
+        return cx, cy, cw, ch, False
+
+
 def cmd_preview_frames(args: argparse.Namespace) -> int:
     """Seek key timestamps in JianYing Editor, capture preview canvas frames, and tile into a visual QC sheet."""
     pid, ed_win = _require_editor_window(args.draft, wait_sec=args.wait)
@@ -557,6 +641,9 @@ def cmd_preview_frames(args: argparse.Namespace) -> int:
     cols = max(1, args.cols)
     tile_w = max(160, args.tile_width)
     tile_h = max(90, int(round(tile_w * 9 / 16)))
+    auto_trim = not bool(getattr(args, "no_auto_trim", False))
+    locked_trim_box: tuple[int, int, int, int] | None = None
+    auto_trimmed = False
 
     captured: list[dict[str, Any]] = []
     labels: list[str] = []
@@ -598,6 +685,17 @@ def cmd_preview_frames(args: argparse.Namespace) -> int:
                 cy = int(round(sh * args.crop_y))
                 cw = max(64, int(round(sw * args.crop_w)))
                 ch = max(64, int(round(sh * args.crop_h)))
+                if auto_trim:
+                    if locked_trim_box is None:
+                        tcx, tcy, tcw, tch, did_trim = _detect_player_content_box(raw_shot, cx, cy, cw, ch)
+                        if did_trim:
+                            locked_trim_box = (tcx, tcy, tcw, tch)
+                            auto_trimmed = True
+                            # Adapt tile height for portrait/tall content so text legibility is preserved (3x sharper)
+                            if tch > tcw:
+                                tile_h = max(tile_h, min(int(round(tile_w * tch / max(1, tcw))), tile_w * 2))
+                    if locked_trim_box is not None:
+                        cx, cy, cw, ch = locked_trim_box
                 vf = (
                     f"crop={cw}:{ch}:{cx}:{cy},"
                     f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
@@ -664,6 +762,7 @@ def cmd_preview_frames(args: argparse.Namespace) -> int:
             "cols": cols,
             "rows": rows,
             "tile_size": [tile_w, tile_h],
+            "auto_trimmed": auto_trimmed,
             "labels_drawn": labeled,
             "frame_count": len(captured),
             "frames": captured,

@@ -1051,6 +1051,131 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
         self.assertIn("amount", scroll_payloads[0])
         self.assertNotIn("delta_y", scroll_payloads[0], "Must use valid cua-driver scroll schema (direction/amount)")
 
+    def test_v181_checkbox_fallback_export_resilience_and_portrait_trim(self) -> None:
+        # 1. Inspector: 6.0pt fallback offset & JianYing 11.9 super-resolution / quality-enhance label mapping
+        from PIL import Image, ImageDraw
+        self.assertIn("超清画质", ui.WIN_GROUP_LABELS["automationqualityenhancegroup"])
+        self.assertIn("补分辨率", ui.WIN_GROUP_LABELS["automationsuperresolutiongroup"])
+
+        blank_png = self.td / "blank_inspector.png"
+        Image.new("RGB", (400, 400), (30, 30, 30)).save(blank_png)
+        cands, aligned = ui._resolve_checkbox_click_candidates(
+            str(blank_png),
+            {"x": 0.0, "y": 0.0, "width": 400.0, "height": 400.0},
+            1.0,
+            1.0,
+            {"label": "automationqualityEnhanceGroup", "frame": {"x": 100.0, "y": 100.0, "w": 180.0, "h": 24.0}},
+            [],
+            was_checked=False,
+            cyan_centroid=None,
+        )
+        self.assertIsNone(aligned)
+        self.assertEqual(cands[0], (6.0, 0.0), "6.0pt checkbox centroid must be first fallback when no cyan peer exists")
+
+        # 2. Export: idempotent combobox skip when Export dialog already displays target 1080P & 30fps
+        exp_win = {"window_id": 88, "title": "导出-v181", "bounds": {"x": 0.0, "y": 0.0, "width": 700.0, "height": 600.0}}
+        out_mp4 = self.td / "v181_out.mp4"
+        exp_state_init = {
+            "elements": [{"label": "ExportOkBtn", "frame": {"x": 600.0, "y": 540.0, "w": 60.0, "h": 28.0}}],
+            "observations": [
+                {"label": "ExportSharpnessInput", "value": "1080P", "frame": {"x": 420.0, "y": 200.0, "w": 160.0, "h": 28.0}},
+                {"label": "FrameRateInput", "value": "30", "frame": {"x": 420.0, "y": 280.0, "w": 160.0, "h": 28.0}},
+                {"value": str(out_mp4)},
+            ],
+        }
+        exp_state_done = {
+            "elements": [{"label": "automationcloseBtn", "frame": {"x": 600.0, "y": 540.0, "w": 60.0, "h": 28.0}}],
+            "observations": [],
+        }
+
+        # 3 & 4. Export polling: survive transient cua-driver socket disconnect (os error 61) + auto-click "继续导出" modal
+        self.assertTrue(ui._is_transient_cua_error(ui.UIError("connect to cua-driver.sock: Connection refused (os error 61)")))
+        self.assertFalse(ui._is_transient_cua_error(ui.UIError("ExportOkBtn not found")))
+
+        confirm_win = {
+            "window_id": 99,
+            "title": "",
+            "layer": 8,
+            "bounds": {"x": 528.0, "y": 369.0, "width": 353.0, "height": 145.0},
+        }
+        list_calls = {"n": 0}
+        daemon_restarts = {"n": 0}
+        confirm_clicks = []
+
+        def fake_list_wins(_pid):
+            list_calls["n"] += 1
+            if list_calls["n"] == 1:
+                raise ui.UIError("cua-driver list_windows failed (1): Connection refused (os error 61)")
+            if list_calls["n"] == 2:
+                return [exp_win, confirm_win]
+            return [exp_win]
+
+        def fake_ensure_daemon():
+            daemon_restarts["n"] += 1
+
+        def fake_cua(tool, payload=None, allow_fail=False):
+            payload = payload or {}
+            if tool == "get_window_state":
+                if payload.get("window_id") == 99:
+                    return {
+                        "elements": [{"label": "继续导出", "frame": {"x": 790.0, "y": 470.0, "w": 72.0, "h": 28.0}}],
+                        "observations": [{"label": "当前有任务执行中"}],
+                    }
+                if list_calls["n"] == 0:
+                    return exp_state_init
+                if len(confirm_clicks) >= 1:
+                    shutil.copyfile(self.vid_a, out_mp4)
+                    return exp_state_done
+                return exp_state_init
+            return {"ok": True}
+
+        def fake_click_center(_pid, win, frame, **_k):
+            if win.get("window_id") == 99:
+                confirm_clicks.append(frame)
+
+        args_exp = argparse.Namespace(
+            draft=None, backend="cua", res="1080p", fps="30",
+            output_dir=None, dry_run=False, keep_open=False, wait=5.0,
+            timeout=15.0, close_after=False, quit_after=False,
+        )
+        ui._EMIT_SINK = []
+        try:
+            with mock.patch.object(ui, "IS_WIN", False), \
+                 mock.patch.object(ui, "ensure_cua_daemon", side_effect=fake_ensure_daemon), \
+                 mock.patch.object(ui, "get_main_pid", return_value=1), \
+                 mock.patch.object(ui, "classify_windows", return_value={"stage": "export_dialog", "export_window": exp_win, "editor_window": None}), \
+                 mock.patch.object(ui, "list_jianying_windows", side_effect=fake_list_wins), \
+                 mock.patch.object(ui, "cua_call", side_effect=fake_cua), \
+                 mock.patch.object(ui, "click_frame_center", side_effect=fake_click_center), \
+                 mock.patch.object(ui, "_select_combobox_popup_option") as m_combo, \
+                 mock.patch.object(ui, "_verify_exported_mp4", return_value={"path": str(out_mp4), "probe_ok": True}), \
+                 mock.patch.object(ui.time, "sleep"):
+                rc = ui.cmd_export(args_exp)
+            self.assertEqual(rc, 0)
+            m_combo.assert_not_called()
+            self.assertGreaterEqual(daemon_restarts["n"], 2, "Must call ensure_cua_daemon on transient socket error")
+            self.assertEqual(len(confirm_clicks), 1, "Must auto-click '继续导出' confirmation modal exactly once")
+        finally:
+            ui._EMIT_SINK = None
+
+        # 5. Preview frames: auto-trim portrait pillarbox bars while leaving full-width 16:9 untouched
+        portrait_shot = self.td / "portrait_player.png"
+        im_p = Image.new("RGB", (600, 400), (20, 20, 20))
+        d_p = ImageDraw.Draw(im_p)
+        d_p.rectangle([210, 40, 390, 395], fill=(220, 200, 180))
+        im_p.save(portrait_shot)
+        nx, ny, nw, nh, did_trim = ui._detect_player_content_box(portrait_shot, 0, 0, 600, 400)
+        self.assertTrue(did_trim, "Portrait video inside dark 16:9 player must be auto-trimmed")
+        self.assertLess(nw, 220)
+        self.assertGreater(nh, 300)
+
+        landscape_shot = self.td / "landscape_player.png"
+        im_l = Image.new("RGB", (600, 400), (140, 160, 180))
+        im_l.save(landscape_shot)
+        lx, ly, lw, lh, did_trim_l = ui._detect_player_content_box(landscape_shot, 0, 0, 600, 400)
+        self.assertFalse(did_trim_l, "Full-width 16:9 landscape player must not be trimmed")
+        self.assertEqual((lx, ly, lw, lh), (0, 0, 600, 400))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
