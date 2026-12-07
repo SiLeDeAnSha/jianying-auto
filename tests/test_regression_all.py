@@ -1223,6 +1223,50 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
         self.assertAlmostEqual(aligned, -6.25, delta=0.6)
         self.assertAlmostEqual(cands[0][0], -6.25, delta=0.6)
 
+        # Windows 4K 200% DPI OCR path: label at x=1600, h=28 (dpi_scale=2.0); gray checkbox 34px to the left at x=1554..1577
+        win_pre = self.td / "win4k_pre.png"
+        win_post = self.td / "win4k_post.png"
+        for fp, color in ((win_pre, (81, 81, 81)), (win_post, (0, 193, 205))):
+            wim = Image.new("RGB", (2000, 1200), (38, 38, 38))
+            wd = ImageDraw.Draw(wim)
+            wd.rounded_rectangle([1554, 412, 1577, 435], radius=5, fill=color)
+            wim.save(fp)
+
+        win_clicks = []
+        ocr_stage = {"n": 0}
+
+        def fake_win_ocr(_pid, _wid):
+            ocr_stage["n"] += 1
+            shot_p = str(win_post if win_clicks else win_pre)
+            return (
+                {"screenshot_width": 2000, "screenshot_height": 1200},
+                [{"text": "超清画质", "x": 1600, "y": 410, "w": 112, "h": 28}],
+                shot_p,
+            )
+
+        def fake_win_cua(tool, payload=None, allow_fail=False):
+            if tool == "click":
+                win_clicks.append((payload["x"], payload["y"]))
+            return {"ok": True}
+
+        ed_win = {"window_id": 500, "bounds": {"x": 0.0, "y": 0.0, "width": 2000.0, "height": 1200.0}}
+        with mock.patch.object(ui, "_win_ocr_window", side_effect=fake_win_ocr), \
+             mock.patch.object(ui, "cua_call", side_effect=fake_win_cua), \
+             mock.patch.object(ui, "_record_script_cursor"), \
+             mock.patch.object(ui.time, "sleep"):
+            wres = ui._toggle_right_panel_group_win_ocr(
+                10, ed_win, [{"label": "WIN_OCR:clip1"}],
+                panel_used="video_screen", sub_tab="base",
+                group_name="automationqualityEnhanceGroup",
+                option_label=None, desired_state="on",
+            )
+        self.assertTrue(wres["ok"])
+        self.assertTrue(wres["verified_checked"])
+        self.assertEqual(len(win_clicks), 1, "Must hit 4K 200% DPI gray checkbox center on first click")
+        # Exact box center is (1565.5, 423.5) — far left of old broken hit['x']-18=1582!
+        self.assertAlmostEqual(win_clicks[0][0], 1566, delta=2)
+        self.assertAlmostEqual(win_clicks[0][1], 424, delta=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

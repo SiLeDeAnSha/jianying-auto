@@ -146,14 +146,20 @@ def _toggle_right_panel_group_win_ocr(
     if not hit:
         raise UIError(f"Windows OCR did not find {group_name!r} ({keywords}) in {panel_used}/{sub_tab}; seen: {seen[:25]}")
 
-    # Check cyan checkbox pixel region immediately to the LEFT of the Chinese label text (returns exact centroid when ON)
+    # Visually locate the gray/cyan rounded checkbox square to the LEFT of the OCR label text (DPI-adaptive for 100%–200% 4K)
+    dpi_scale = max(1.0, min(3.0, float(hit.get("h") or 16) / 14.0))
     cb_box = (
-        max(0, int(hit["x"] - 42)),
-        max(0, int(hit["y"] - 6)),
-        max(0, int(hit["x"] - 2)),
-        int(hit["y"] + hit["h"] + 8),
+        max(0, int(round(hit["x"] - 48.0 * dpi_scale))),
+        max(0, int(round(hit["y"] - 8.0 * dpi_scale))),
+        max(0, int(round(hit["x"] - 2.0))),
+        int(round(hit["y"] + hit["h"] + 10.0 * dpi_scale)),
     )
-    was_checked, cyan_centroid, _ = _inspect_checkbox_in_png(shot_hit, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
+    pre_box = _detect_checkbox_box_in_png(shot_hit, bounds, dpi_scale, dpi_scale, {}, pixel_box=cb_box)
+    if pre_box is not None:
+        was_checked: bool | None = bool(pre_box["checked"])
+        cyan_centroid: tuple[float, float] | None = (pre_box["cx"], pre_box["cy"]) if was_checked else None
+    else:
+        was_checked, cyan_centroid, _ = _inspect_checkbox_in_png(shot_hit, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
     should_click = True
     action_taken = "toggled"
     if desired_state == "on" and was_checked is True:
@@ -168,18 +174,46 @@ def _toggle_right_panel_group_win_ocr(
         click_mode = "foreground" if (len(selected) > 1 or core._FG_ACTIVATED_ONCE) else "background"
         if click_mode == "foreground":
             check_focus_guard(stage=f"win_toggle_{group_name}")
-        if was_checked is True and cyan_centroid is not None:
-            cb_x = int(round(cyan_centroid[0]))
-            cb_y = int(round(cyan_centroid[1]))
-        else:
-            cb_x = max(0, int(hit["x"] - 18))
-            cb_y = int(hit["y"] + hit["h"] / 2)
-        cua_call("click", {"pid": pid, "window_id": wid, "x": cb_x, "y": cb_y, "delivery_mode": click_mode})
-        if click_mode == "foreground":
-            _record_script_cursor()
-        time.sleep(0.75)
-        _, _, post_shot = _win_ocr_window(pid, wid)
-        verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
+        win_cands: list[tuple[int, int]] = []
+        if pre_box is not None:
+            win_cands.append((int(round(pre_box["cx"])), int(round(pre_box["cy"]))))
+        elif was_checked is True and cyan_centroid is not None:
+            win_cands.append((int(round(cyan_centroid[0])), int(round(cyan_centroid[1]))))
+        fallback_y = int(round(hit["y"] + hit["h"] / 2.0))
+        for mult in (16.0, 24.0, 12.0):
+            fx = max(0, int(round(hit["x"] - mult * dpi_scale)))
+            if all(abs(fx - cx) >= max(4, int(4 * dpi_scale)) for cx, _ in win_cands):
+                win_cands.append((fx, fallback_y))
+
+        achieved = False
+        for cb_x, cb_y in win_cands[:3]:
+            cua_call("click", {"pid": pid, "window_id": wid, "x": cb_x, "y": cb_y, "delivery_mode": click_mode})
+            if click_mode == "foreground":
+                _record_script_cursor()
+            time.sleep(0.75)
+            _, _, post_shot = _win_ocr_window(pid, wid)
+            post_box = _detect_checkbox_box_in_png(post_shot, bounds, dpi_scale, dpi_scale, {}, pixel_box=cb_box)
+            if post_box is not None:
+                verified_checked = bool(post_box["checked"])
+            else:
+                verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, 1.0, 1.0, {}, pixel_box=cb_box)
+            if desired_state == "on" and verified_checked is True:
+                achieved = True
+                break
+            if desired_state == "off" and verified_checked is False:
+                achieved = True
+                break
+            if desired_state == "toggle" and (was_checked is None or verified_checked != was_checked):
+                achieved = True
+                break
+            if verified_checked is None:
+                achieved = True
+                break
+        if not achieved and desired_state in ("on", "off"):
+            raise UIError(
+                f"Windows OCR failed to toggle {hit['text']!r} to {desired_state!r}: "
+                f"was_checked={was_checked}, verified_checked={verified_checked}, tried={win_cands[:3]}"
+            )
         action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
 
     selected_option = None
