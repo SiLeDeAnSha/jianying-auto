@@ -1176,6 +1176,53 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
         self.assertFalse(did_trim_l, "Full-width 16:9 landscape player must not be trimmed")
         self.assertEqual((lx, ly, lw, lh), (0, 0, 600, 400))
 
+    def test_v182_visual_gray_and_cyan_checkbox_box_detector_immune_to_vip_diamond(self) -> None:
+        from PIL import Image, ImageDraw
+        shot = self.td / "inspector_vip_rows.png"
+        im = Image.new("RGB", (400, 260), (38, 38, 38))
+        d = ImageDraw.Draw(im)
+        # Row 1 (checked cyan 24x24 square at x=20..43, y=30..53 -> center (31.5, 41.5))
+        d.rounded_rectangle([20, 30, 43, 53], radius=5, fill=(0, 193, 205))
+        d.line([(26, 42), (31, 47), (38, 36)], fill=(255, 255, 255), width=3)
+        # Row 2 (unchecked gray 24x24 square at x=20..43, y=130..153 -> center (31.5, 141.5))
+        # PLUS a cyan VIP diamond icon to its right (x=190..215, y=130..153) to verify diamond immunity!
+        d.rounded_rectangle([20, 130, 43, 153], radius=5, fill=(81, 81, 81))
+        d.polygon([(195, 132), (210, 132), (215, 140), (202, 153), (190, 140)], fill=(0, 205, 220))
+        im.save(shot)
+
+        bounds = {"x": 0.0, "y": 0.0, "width": 200.0, "height": 130.0}
+        b1 = ui._detect_checkbox_box_in_png(
+            str(shot), bounds, 2.0, 2.0,
+            {"x": 10.0, "y": 15.0, "w": 160.0, "h": 14.0},
+            pixel_box=(0, 10, 300, 75),
+        )
+        self.assertIsNotNone(b1)
+        self.assertTrue(b1["checked"])
+        self.assertAlmostEqual(b1["cx"], 31.5, delta=1.0)
+        self.assertAlmostEqual(b1["cy"], 41.5, delta=1.0)
+
+        b2 = ui._detect_checkbox_box_in_png(
+            str(shot), bounds, 2.0, 2.0,
+            {"x": 10.0, "y": 65.0, "w": 160.0, "h": 14.0},
+            pixel_box=(0, 110, 300, 175),
+        )
+        self.assertIsNotNone(b2)
+        self.assertFalse(b2["checked"], "Must detect unchecked gray box, NOT right-side cyan VIP diamond")
+        self.assertAlmostEqual(b2["cx"], 31.5, delta=1.0)
+        self.assertAlmostEqual(b2["cy"], 141.5, delta=1.0)
+
+        # Also verify _resolve_checkbox_click_candidates puts exact visual gray box center first even with offset AX frame
+        cands, aligned = ui._resolve_checkbox_click_candidates(
+            str(shot), bounds, 2.0, 2.0,
+            {"label": "automationqualityEnhanceGroup", "frame": {"x": 22.0, "y": 65.0, "w": 160.0, "h": 14.0}},
+            [],
+            was_checked=False,
+            cyan_centroid=None,
+        )
+        # Box cx=31.5px -> 15.75pt; frame.x=22.0pt -> expected negative x_offset -6.25pt (left of text frame!)
+        self.assertAlmostEqual(aligned, -6.25, delta=0.6)
+        self.assertAlmostEqual(cands[0][0], -6.25, delta=0.6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

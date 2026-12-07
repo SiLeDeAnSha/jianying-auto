@@ -500,6 +500,141 @@ def _inspect_checkbox_in_png(
     except Exception:
         return None, None, 0
 
+def _detect_checkbox_box_in_png(
+    png_path: str,
+    bounds: dict[str, float],
+    sx: float,
+    sy: float,
+    frame: dict[str, float],
+    *,
+    pixel_box: tuple[int, int, int, int] | None = None,
+) -> dict[str, Any] | None:
+    """Visually locate JianYing's ~12x12pt rounded-square checkbox (checked cyan OR unchecked gray) inside the row ROI.
+
+    Strictly prefers the leftmost valid square component so right-side cyan VIP diamond icons can never hijack clicks.
+    Returns {'checked', 'cx', 'cy', 'x0', 'y0', 'x1', 'y1', 'w', 'h', 'fill_ratio'} in screenshot pixels, or None.
+    """
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        im = Image.open(png_path).convert("RGB")
+        iw, ih = im.size
+        if pixel_box is not None:
+            x0, y0, x1, y1 = pixel_box
+        else:
+            rx = frame["x"] - bounds["x"]
+            ry = frame["y"] - bounds["y"]
+            # Reach slightly left of frame.x (-24pt) in case AX frame starts at text, and cap at +56pt to stay clear of VIP icons
+            x0 = int(round((rx - 24.0) * sx))
+            x1 = int(round((rx + 56.0) * sx))
+            y0 = int(round((ry - 6.0) * sy))
+            y1 = int(round((ry + frame["h"] + 6.0) * sy))
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(iw, x1), min(ih, y1)
+        rw, rh = x1 - x0, y1 - y0
+        if rw < 10 or rh < 10:
+            return None
+
+        px = im.load()
+        bg_samples: list[tuple[int, int, int]] = []
+        for by in (y0 + 1, max(y0, y1 - 2)):
+            for bx in range(x0, x1, max(1, rw // 16)):
+                r, g, b = px[bx, by]
+                if max(r, g, b) <= 58 and (max(r, g, b) - min(r, g, b)) <= 8:
+                    bg_samples.append((r, g, b))
+        if bg_samples:
+            bg_lum = sum((v[0] + v[1] + v[2]) / 3.0 for v in bg_samples) / len(bg_samples)
+        else:
+            bg_lum = 38.0
+
+        scale_avg = max(0.5, (sx + sy) / 2.0)
+        min_side = max(7, int(round(8.5 * scale_avg)))
+        max_side = max(18, int(round(18.0 * scale_avg)))
+
+        def _scan_mode(mode: str) -> dict[str, Any] | None:
+            mask = [[False] * rw for _ in range(rh)]
+            for dy in range(rh):
+                py = y0 + dy
+                for dx in range(rw):
+                    r, g, b = px[x0 + dx, py]
+                    if mode == "cyan":
+                        if g > 130 and b > 140 and r < 95 and (g - r) > 45:
+                            mask[dy][dx] = True
+                    else:
+                        lum = (r + g + b) / 3.0
+                        if (bg_lum + 20.0 <= lum <= 135.0) and (max(r, g, b) - min(r, g, b) <= 10):
+                            mask[dy][dx] = True
+
+            visited = [[False] * rw for _ in range(rh)]
+            best: dict[str, Any] | None = None
+            for sy_i in range(rh):
+                for sx_i in range(rw):
+                    if not mask[sy_i][sx_i] or visited[sy_i][sx_i]:
+                        continue
+                    q = [(sx_i, sy_i)]
+                    visited[sy_i][sx_i] = True
+                    min_x = max_x = sx_i
+                    min_y = max_y = sy_i
+                    area = 0
+                    while q:
+                        cx_i, cy_i = q.pop()
+                        area += 1
+                        if cx_i < min_x:
+                            min_x = cx_i
+                        if cx_i > max_x:
+                            max_x = cx_i
+                        if cy_i < min_y:
+                            min_y = cy_i
+                        if cy_i > max_y:
+                            max_y = cy_i
+                        for nx, ny in ((cx_i - 1, cy_i), (cx_i + 1, cy_i), (cx_i, cy_i - 1), (cx_i, cy_i + 1)):
+                            if 0 <= nx < rw and 0 <= ny < rh and mask[ny][nx] and not visited[ny][nx]:
+                                visited[ny][nx] = True
+                                q.append((nx, ny))
+                    bw = max_x - min_x + 1
+                    bh = max_y - min_y + 1
+                    if not (min_side <= bw <= max_side and min_side <= bh <= max_side):
+                        continue
+                    aspect = bw / float(bh)
+                    if not (0.72 <= aspect <= 1.38):
+                        continue
+                    fill = area / float(bw * bh)
+                    min_fill = 0.45 if mode == "cyan" else 0.68
+                    if fill < min_fill:
+                        continue
+                    score = (min_x, -fill)
+                    cand = {
+                        "checked": mode == "cyan",
+                        "cx": round(x0 + (min_x + max_x) / 2.0, 2),
+                        "cy": round(y0 + (min_y + max_y) / 2.0, 2),
+                        "x0": x0 + min_x,
+                        "y0": y0 + min_y,
+                        "x1": x0 + max_x,
+                        "y1": y0 + max_y,
+                        "w": bw,
+                        "h": bh,
+                        "fill_ratio": round(fill, 3),
+                        "_score": score,
+                    }
+                    if best is None or cand["_score"] < best["_score"]:
+                        best = cand
+            return best
+
+        res_c = _scan_mode("cyan")
+        res_g = _scan_mode("gray")
+        if res_c and res_g:
+            chosen = res_c if res_c["x0"] <= res_g["x0"] else res_g
+        else:
+            chosen = res_c or res_g
+        if chosen is not None:
+            chosen.pop("_score", None)
+        return chosen
+    except Exception:
+        return None
+
+
 def _is_checkbox_checked_in_png(
     png_path: str,
     bounds: dict[str, float],

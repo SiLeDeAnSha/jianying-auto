@@ -20,6 +20,7 @@ from typing import Any
 from . import core
 from .core import (
     UIError,
+    _detect_checkbox_box_in_png,
     _emit,
     _find_rightmost_cyan_button,
     _inspect_checkbox_in_png,
@@ -232,14 +233,26 @@ def _resolve_checkbox_click_candidates(
 ) -> tuple[list[tuple[float, float]], float | None]:
     """Build ordered (x_offset_pt, y_offset_pt) click candidates for a right-inspector checkbox.
 
-    When turning ON an unchecked row, measures the X column of any already-checked cyan checkbox
-    in the same right inspector (e.g. '混合') so clicks land cleanly on the square box rather than
-    drifting onto the text label.
+    Priority:
+    1. Direct visual detection of this row's own ~12x12pt rounded-square box (checked cyan OR unchecked gray).
+    2. Same-column alignment from a visually detected peer checkbox in the right inspector (immune to VIP diamonds).
+    3. Conservative left-edge fallback offsets (6.0, 14.0, 22.0, 28.0).
     """
+    gf = group_obs["frame"]
+    own_box = _detect_checkbox_box_in_png(png_path, bounds, sx, sy, gf)
+    if own_box is not None:
+        cx_off = round((own_box["cx"] / sx) + bounds["x"] - gf["x"], 2)
+        cy_off = round((own_box["cy"] / sy) + bounds["y"] - (gf["y"] + gf["h"] / 2.0), 2)
+        cands: list[tuple[float, float]] = [(cx_off, cy_off)]
+        for fx in (6.0, 14.0, 22.0):
+            if all(abs(fx - x) >= 3.5 for x, _ in cands):
+                cands.append((fx, cy_off))
+        return cands, cx_off
+
     if was_checked is True and cyan_centroid is not None:
-        cx_off = round((cyan_centroid[0] / sx) + bounds["x"] - group_obs["frame"]["x"], 2)
-        cy_off = round((cyan_centroid[1] / sy) + bounds["y"] - (group_obs["frame"]["y"] + group_obs["frame"]["h"] / 2.0), 2)
-        return [(cx_off, cy_off), (14.0, 0.0), (28.0, 0.0)], cx_off
+        cx_off = round((cyan_centroid[0] / sx) + bounds["x"] - gf["x"], 2)
+        cy_off = round((cyan_centroid[1] / sy) + bounds["y"] - (gf["y"] + gf["h"] / 2.0), 2)
+        return [(cx_off, cy_off), (6.0, 0.0), (14.0, 0.0), (28.0, 0.0)], cx_off
 
     aligned_x_off: float | None = None
     right_min_x = bounds["x"] + bounds["width"] - 360
@@ -253,10 +266,17 @@ def _resolve_checkbox_click_candidates(
             continue
         if not plbl.startswith("automation"):
             continue
+        p_box = _detect_checkbox_box_in_png(png_path, bounds, sx, sy, pf)
+        if p_box is not None:
+            anchor_abs_x = (p_box["cx"] / sx) + bounds["x"]
+            cand_off = round(anchor_abs_x - gf["x"], 2)
+            if -20.0 <= cand_off <= 42.0:
+                aligned_x_off = cand_off
+                break
         p_checked, p_centroid, _ = _inspect_checkbox_in_png(png_path, bounds, sx, sy, pf)
         if p_checked is True and p_centroid is not None:
             anchor_abs_x = (p_centroid[0] / sx) + bounds["x"]
-            cand_off = round(anchor_abs_x - group_obs["frame"]["x"], 2)
+            cand_off = round(anchor_abs_x - gf["x"], 2)
             if 4.0 <= cand_off <= 42.0:
                 aligned_x_off = cand_off
                 break
@@ -385,7 +405,13 @@ def _toggle_right_panel_group(
     )
     sx_c = (st_chk.get("screenshot_width") or bounds["width"]) / bounds["width"]
     sy_c = (st_chk.get("screenshot_height") or bounds["height"]) / bounds["height"]
-    was_checked, cyan_centroid, cyan_count = _inspect_checkbox_in_png(chk_shot, bounds, sx_c, sy_c, group_obs["frame"])
+    pre_box = _detect_checkbox_box_in_png(chk_shot, bounds, sx_c, sy_c, group_obs["frame"])
+    if pre_box is not None:
+        was_checked = bool(pre_box["checked"])
+        cyan_centroid = (pre_box["cx"], pre_box["cy"]) if was_checked else None
+        cyan_count = int(pre_box["w"] * pre_box["h"]) if was_checked else 0
+    else:
+        was_checked, cyan_centroid, cyan_count = _inspect_checkbox_in_png(chk_shot, bounds, sx_c, sy_c, group_obs["frame"])
 
     action_taken = "toggled"
     should_click = True
@@ -397,7 +423,7 @@ def _toggle_right_panel_group(
         action_taken = "already_off"
 
     verified_checked = was_checked
-    click_x_off = 14.0
+    click_x_off = 6.0
     click_y_off = 0.0
     aligned_x_off: float | None = None
     if should_click:
@@ -412,10 +438,46 @@ def _toggle_right_panel_group(
             was_checked=was_checked,
             cyan_centroid=cyan_centroid,
         )
+        desktop_scale = None
+        if core.IS_MAC and click_mode == "foreground":
+            scr_info = cua_call("get_screen_size", {}, allow_fail=True)
+            if isinstance(scr_info, dict) and scr_info.get("scale_factor"):
+                desktop_scale = float(scr_info["scale_factor"])
         achieved = False
+        cur_group_frame = dict(group_obs["frame"])
         for try_idx, (cand_x_off, cand_y_off) in enumerate(candidates[:4]):
+            if try_idx > 0:
+                # Re-read live group frame before retrying in case a prior click expanded/collapsed rows and shifted Y
+                st_ref = cua_call(
+                    "get_window_state",
+                    {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False},
+                    allow_fail=True,
+                )
+                ref_cand = next(
+                    (o for o in (st_ref.get("observations") or []) if (o.get("label") or "") == (group_obs.get("label") or "")),
+                    None,
+                )
+                if ref_cand and ref_cand.get("frame"):
+                    cur_group_frame = dict(ref_cand["frame"])
             click_x_off, click_y_off = cand_x_off, cand_y_off
-            click_frame_center(pid, ed_win, group_obs["frame"], x_offset_pt=click_x_off, y_offset_pt=click_y_off, delivery_mode=click_mode)
+            if core.IS_MAC and click_mode == "foreground" and desktop_scale and try_idx == 0 and pre_box is not None:
+                # Use exact desktop physical pixels for the visually locked square box center (eliminates ~3% Qt window_id drift)
+                ensure_jianying_frontmost(pid, stage="toggle_panel_checkbox_desktop")
+                check_focus_guard(stage="toggle_panel_checkbox_desktop")
+                abs_x_pt = bounds["x"] + (pre_box["cx"] / sx_c)
+                abs_y_pt = bounds["y"] + (pre_box["cy"] / sy_c)
+                cua_call(
+                    "click",
+                    {
+                        "scope": "desktop",
+                        "x": int(round(abs_x_pt * desktop_scale)),
+                        "y": int(round(abs_y_pt * desktop_scale)),
+                        "delivery_mode": "foreground",
+                    },
+                )
+                _record_script_cursor()
+            else:
+                click_frame_center(pid, ed_win, cur_group_frame, x_offset_pt=click_x_off, y_offset_pt=click_y_off, delivery_mode=click_mode)
             time.sleep(0.65)
             # Post-click readback verification
             post_shot = os.path.join(tempfile.gettempdir(), f"jy_chk_post_{wid}.png")
@@ -434,7 +496,11 @@ def _toggle_right_panel_group(
             if os.path.exists(post_shot):
                 sx_p = (st_post.get("screenshot_width") or bounds["width"]) / bounds["width"]
                 sy_p = (st_post.get("screenshot_height") or bounds["height"]) / bounds["height"]
-                verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, sx_p, sy_p, group_obs["frame"])
+                post_box = _detect_checkbox_box_in_png(post_shot, bounds, sx_p, sy_p, cur_group_frame)
+                if post_box is not None:
+                    verified_checked = bool(post_box["checked"])
+                else:
+                    verified_checked, _, _ = _inspect_checkbox_in_png(post_shot, bounds, sx_p, sy_p, cur_group_frame)
             if desired_state == "on" and verified_checked is True:
                 achieved = True
                 break
@@ -451,7 +517,7 @@ def _toggle_right_panel_group(
         if not achieved and desired_state in ("on", "off"):
             raise UIError(
                 f"Failed to toggle {group_obs['label']!r} to {desired_state!r}: "
-                f"was_checked={was_checked}, verified_checked={verified_checked}, tried_offsets={candidates[:3]}"
+                f"was_checked={was_checked}, verified_checked={verified_checked}, tried_offsets={candidates[:4]}"
             )
         action_taken = "turned_on" if desired_state == "on" else ("turned_off" if desired_state == "off" else "toggled")
 
