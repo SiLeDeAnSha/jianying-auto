@@ -151,6 +151,119 @@ def _default_draft_root() -> Path:
     return Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
 
 
+def _default_user_data_root(draft_root: Path, explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser()
+    env_ud = os.environ.get("JIANYING_USER_DATA")
+    if env_ud:
+        return Path(env_ud).expanduser()
+    dr = Path(draft_root).expanduser()
+    if dr.name == "com.lveditor.draft" and dr.parent.name == "Projects":
+        return dr.parent.parent
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+        return base / "JianyingPro/User Data"
+    return Path.home() / "Movies/JianyingPro/User Data"
+
+
+def _resolve_word_art_package(
+    effect_id: str,
+    user_data_root: Path,
+    explicit_path: str | None = None,
+) -> tuple[Path, dict[str, Any]] | None:
+    if explicit_path:
+        p = Path(explicit_path).expanduser()
+        es = p if p.name == "effectStyle.json" else (p / "effectStyle.json")
+        if es.is_file():
+            return es.parent.resolve(), json.loads(es.read_text(encoding="utf-8"))
+    eid_dir = user_data_root / "Cache/artistEffect" / str(effect_id)
+    if not eid_dir.is_dir():
+        return None
+    candidates = [p for p in eid_dir.glob("*/effectStyle.json") if p.is_file()]
+    if not candidates:
+        return None
+    es = max(candidates, key=lambda p: p.stat().st_mtime)
+    return es.parent.resolve(), json.loads(es.read_text(encoding="utf-8"))
+
+
+def _resolve_effect_style_textures(obj: Any, hash_dir: Path) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k == "texture" and isinstance(v, dict):
+                tv = dict(v)
+                tpath = str(tv.get("path") or "").strip()
+                if tpath and not Path(tpath).is_absolute():
+                    cand = hash_dir / tpath
+                    if cand.exists():
+                        tv["path"] = str(cand.resolve())
+                out[k] = tv
+            else:
+                out[k] = _resolve_effect_style_textures(v, hash_dir)
+        return out
+    if isinstance(obj, list):
+        return [_resolve_effect_style_textures(x, hash_dir) for x in obj]
+    return obj
+
+
+def _inject_word_arts_into_draft(
+    draft_content_path: Path,
+    pending_word_arts: list[dict[str, Any]],
+) -> int:
+    if not pending_word_arts or not draft_content_path.is_file():
+        return 0
+    data = json.loads(draft_content_path.read_text(encoding="utf-8"))
+    mats = data.get("materials") or {}
+    effects_by_id = {
+        e.get("id"): e
+        for e in (mats.get("effects") or [])
+        if isinstance(e, dict) and e.get("id")
+    }
+    texts_by_id = {
+        t.get("id"): t
+        for t in (mats.get("texts") or [])
+        if isinstance(t, dict) and t.get("id")
+    }
+
+    applied = 0
+    for item in pending_word_arts:
+        hash_dir: Path | None = item.get("hash_dir")
+        style_data: dict[str, Any] | None = item.get("style_data")
+        eid = str(item["effect_id"])
+        name = str(item.get("name") or "")
+
+        eff = effects_by_id.get(item["effect_global_id"])
+        if eff is not None:
+            if hash_dir is not None:
+                eff["path"] = str(hash_dir)
+            if name:
+                eff["name"] = name
+
+        tm = texts_by_id.get(item["text_material_id"])
+        if tm is not None and hash_dir is not None and style_data is not None:
+            try:
+                content = json.loads(tm.get("content") or "{}")
+            except Exception:
+                content = {}
+            styles = content.get("styles")
+            if isinstance(styles, list) and styles and isinstance(styles[0], dict):
+                resolved_es = _resolve_effect_style_textures(style_data, hash_dir)
+                s0 = styles[0]
+                for key in ("fill", "strokes", "shadows", "inner_shadows", "textable"):
+                    if key in resolved_es:
+                        s0[key] = resolved_es[key]
+                s0["effectStyle"] = {"id": eid, "path": str(hash_dir)}
+                tm["content"] = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+                if not item.get("has_explicit_bg"):
+                    tm["background_alpha"] = 0.0
+                    tm["background_color"] = ""
+                applied += 1
+
+    draft_content_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return applied
+
+
 def _emit(payload: dict[str, Any], code: int = 0) -> int:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return code
@@ -655,6 +768,7 @@ def _validate_and_apply_leaders(
             "border": {"color": "#0A1426", "alpha": 0.9, "width": 18.0},
             "shadow": {"color": "#000000", "alpha": 0.75, "diffuse": 12.0, "distance": 4.0},
             "background": {"color": "#0D2447", "style": 1, "alpha": 0.82, "round_radius": 0.18, "height": 0.16, "width": 0.18},
+            "allow_background": True,
             "anim_in": "渐显",
             "anim_out": "渐隐",
             "anim_dur": 0.25,
@@ -773,6 +887,9 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
     color_profiles: dict[str, dict[str, Any]] = plan.get("color_profiles") or {}
     text_styles: dict[str, dict[str, Any]] = plan.get("text_styles") or {}
     allow_commercial_font = bool(plan.get("allow_commercial_font", False))
+    allow_background_global = bool(plan.get("allow_background", False))
+    user_data_root = _default_user_data_root(draft_root, getattr(args, "user_data", None))
+    pending_word_arts: list[dict[str, Any]] = []
 
     tracks_cfg: list[dict[str, Any]] = list(plan.get("tracks") or [])
     # Optional convenience top-level SRT subtitle import
@@ -1062,7 +1179,7 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                             style_cfg.update(text_styles[raw_style["base"]])
                         style_cfg.update(raw_style)
                     # Direct segment overrides
-                    for k in ("font", "size", "bold", "italic", "underline", "color", "alpha", "align", "border", "shadow", "background", "anim_in", "anim_out", "anim_dur"):
+                    for k in ("font", "size", "bold", "italic", "underline", "color", "alpha", "align", "border", "shadow", "background", "allow_background", "word_art", "effect_id", "anim_in", "anim_out", "anim_dur", "anim_loop"):
                         if k in seg_cfg and seg_cfg[k] is not None:
                             style_cfg[k] = seg_cfg[k]
 
@@ -1122,6 +1239,10 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                             height=float(bg.get("height", 0.14)),
                             width=float(bg.get("width", 0.14)),
                         )
+                        if not (allow_background_global or bool(style_cfg.get("allow_background", False))):
+                            warnings.append(
+                                f"Text segment on {label} uses a solid TextBackground box; prefer JianYing native word_art (花字) unless a box/pill was explicitly requested."
+                            )
 
                     clip_settings = _build_clip_settings(draft, seg_cfg.get("clip"), seg_cfg.get("pos"))
                     seg = draft.TextSegment(
@@ -1134,6 +1255,45 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                         background=bg_obj,
                         clip_settings=clip_settings,
                     )
+
+                    raw_wa = style_cfg.get("word_art") or style_cfg.get("effect_id")
+                    if raw_wa:
+                        if isinstance(raw_wa, dict):
+                            wa_id = str(raw_wa.get("id") or raw_wa.get("effect_id") or "").strip()
+                            wa_name = str(raw_wa.get("name") or "").strip()
+                            wa_path = raw_wa.get("path")
+                        else:
+                            wa_id = str(raw_wa).strip()
+                            wa_name = ""
+                            wa_path = None
+                        if wa_id:
+                            seg.add_effect(wa_id)
+                            pkg = _resolve_word_art_package(wa_id, user_data_root, wa_path)
+                            if pkg is None:
+                                warnings.append(
+                                    f"Native word_art {wa_id!r} on {label} was not found in local Cache/artistEffect "
+                                    f"({user_data_root / 'Cache/artistEffect'}); run draft_tools.py list-word-arts or click it once in JianYing."
+                                )
+                                pending_word_arts.append({
+                                    "text_material_id": seg.material_id,
+                                    "effect_global_id": seg.effect.global_id,
+                                    "effect_id": wa_id,
+                                    "name": wa_name,
+                                    "hash_dir": None,
+                                    "style_data": None,
+                                    "has_explicit_bg": bool(bg_obj is not None),
+                                })
+                            else:
+                                wa_hash_dir, wa_style_data = pkg
+                                pending_word_arts.append({
+                                    "text_material_id": seg.material_id,
+                                    "effect_global_id": seg.effect.global_id,
+                                    "effect_id": wa_id,
+                                    "name": wa_name,
+                                    "hash_dir": wa_hash_dir,
+                                    "style_data": wa_style_data,
+                                    "has_explicit_bg": bool(bg_obj is not None),
+                                })
 
                     anim_dur = style_cfg.get("anim_dur", 0.25)
                     anim_dur_us = _to_us(float(anim_dur)) if isinstance(anim_dur, (int, float)) else str(anim_dur)
@@ -1167,6 +1327,7 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
             "tracks": track_summaries,
             "transitions_count": total_transitions,
             "filters_count": total_filters,
+            "word_arts_count": len(pending_word_arts),
             "warnings": sorted(set(warnings)),
         }
         if subtitle_report is not None:
@@ -1179,6 +1340,8 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
 
         assert stage_root is not None and stage_draft_dir is not None
         script.save()
+        if pending_word_arts:
+            _inject_word_arts_into_draft(stage_draft_dir / "draft_content.json", pending_word_arts)
 
         # Run sync-info & validate inside staging directory BEFORE publishing to draft_dir
         draft_tools = Path(__file__).resolve().parent / "draft_tools.py"
@@ -1229,6 +1392,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Declarative JSON-to-JianYing-Draft builder (pyJianYingDraft 0.3.1).")
     p.add_argument("--plan", help="Path to plan.json (or '-' to read JSON from stdin).")
     p.add_argument("--root", default=str(_default_draft_root()), help="JianyingPro draft root directory.")
+    p.add_argument("--user-data", help="Optional override for JianyingPro User Data directory (for Cache/artistEffect native word-arts).")
     p.add_argument("--glossary", action="append", default=[], help="Optional extra glossary .txt/.json file for subtitle typo fixing.")
     p.add_argument("--leaders", help="Optional leaders.json roster file for strict protocol order & title redline validation.")
     p.add_argument("--allow-replace", action="store_true", help="Allow overwriting an existing draft folder.")

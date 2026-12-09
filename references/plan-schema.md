@@ -24,7 +24,7 @@ python scripts/build_from_plan.py --plan plan.json
 | `media_root` | string | No | Base directory prepended to relative paths in `media` / `segments[].src`. |
 | `media` | object | No | Alias dictionary `{"clipA": "subdir/clipA.mp4"}` referenced by segment `src`. |
 | `color_profiles` | object | No | Reusable native color presets: `{brightness, contrast, saturation, filter, filter_intensity}`. |
-| `text_styles` | object | No | Reusable text presets: `{font, size, bold, color, align, auto_wrapping, max_line_width, border, shadow, background, anim_in, anim_out, anim_dur}`. |
+| `text_styles` | object | No | Reusable text presets: `{font, size, bold, color, align, auto_wrapping, max_line_width, word_art, border, shadow, background, allow_background, anim_in, anim_out, anim_dur, anim_loop}`. |
 | `subtitles_srt` | string \| object | No | Optional `.srt` file auto-converted into a `text` track (`{"path": "sub.srt", "track": "Subtitles", "style": "subtitle", "pos": [0.0, -0.78]}`). |
 | `subtitle_rules` | object | No | Automatic glossary typo fixing + single-line anti-wrap engine (see below). |
 | `leaders` / `leaders_file` | object \| string | No | Government/conference strict leader protocol order & verbatim title lock + auto lower-thirds (see below). |
@@ -49,6 +49,9 @@ python scripts/build_from_plan.py --plan plan.json
   - `src`, `src_start`, `speed`, `volume` (default `1.0`), `fade_in`, `fade_out`, `clamp_to_source` (default `true`), `keyframes`.
 - **Text segment**:
   - `text`, `style` (preset name or inline dict), `pos` (`[tx, ty]`), `clip`, `keyframes`.
+  - **Native word-art (`word_art` / `effect_id`)**: prefer JianYing native 花字 over hand-assembled boxes. Discover cached IDs on macOS & Windows via `python scripts/draft_tools.py list-word-arts`, then set `"word_art": "<effect_id>"` (or `{"id": "<effect_id>", "name": "..."}`) in `text_styles` or on a segment. `build_from_plan.py` automatically injects `Cache/artistEffect/<id>/<hash>/effectStyle.json` (with resolved texture paths) and `materials.effects` (`type="text_effect"`) with transparent background (`background_alpha=0.0`).
+  - **No default black/dark `background` box**: omit `background` by default; setting `background` without `"allow_background": true` emits a non-blocking guardrail warning.
+  - **BGM from JianYing music library**: inspect cached tracks across macOS & Windows via `python scripts/draft_tools.py list-music --probe` (or use `jianying_ui.py add-resource --tab 音频 --category 音乐库`).
   - Colors accept hex strings (`"#FFD54F"`), 0–1 RGB (`[1.0, 0.84, 0.31]`), or 0–255 RGB (`[255, 213, 79]`).
   - Non-whitelist fonts emit a commercial-license warning unless `"allow_commercial_font": true` is explicitly set.
 

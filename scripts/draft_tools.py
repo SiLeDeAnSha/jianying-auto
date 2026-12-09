@@ -44,6 +44,23 @@ def _default_draft_root() -> Path:
 DEFAULT_DRAFT_ROOT = _default_draft_root()
 
 
+def _default_user_data_root(draft_root: Path | None = None, explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser()
+    env_ud = os.environ.get("JIANYING_USER_DATA")
+    if env_ud:
+        return Path(env_ud).expanduser()
+    if draft_root is not None:
+        dr = Path(draft_root).expanduser()
+        if dr.name == "com.lveditor.draft" and dr.parent.name == "Projects":
+            return dr.parent.parent
+    if IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+        return base / "JianyingPro/User Data"
+    return Path.home() / "Movies/JianyingPro/User Data"
+
+
 def _find_binary(name: str) -> str:
     env_key = f"JIANYING_{name.upper()}"
     if os.environ.get(env_key) and Path(os.environ[env_key]).exists():
@@ -1278,6 +1295,195 @@ def cmd_check_leaders(args: argparse.Namespace) -> int:
     return 0 if payload["ok"] else 1
 
 
+def _rgb_to_hex(rgb: Any) -> str:
+    if not isinstance(rgb, (list, tuple)) or len(rgb) < 3:
+        return ""
+    try:
+        vals = [int(round(max(0.0, min(1.0, float(c))) * 255)) for c in rgb[:3]]
+        return "#{:02X}{:02X}{:02X}".format(*vals)
+    except Exception:
+        return ""
+
+
+def _collect_known_word_art_names(draft_root: Path) -> dict[str, str]:
+    names: dict[str, str] = {}
+    if not draft_root.is_dir():
+        return names
+    for d in draft_root.iterdir():
+        if not d.is_dir():
+            continue
+        dc = d / "draft_content.json"
+        ok, data, _ = _is_plaintext_json(dc)
+        if not ok or not isinstance(data, dict):
+            continue
+        for eff in data.get("materials", {}).get("effects", []) or []:
+            if not isinstance(eff, dict) or eff.get("type") != "text_effect":
+                continue
+            eid = str(eff.get("effect_id") or eff.get("resource_id") or "").strip()
+            nm = str(eff.get("name") or "").strip()
+            if eid and nm and nm != eid and eid not in names:
+                names[eid] = nm
+    return names
+
+
+def cmd_list_word_arts(args: argparse.Namespace) -> int:
+    draft_root = Path(args.root).expanduser()
+    user_data = _default_user_data_root(draft_root, args.user_data)
+    artist_root = user_data / "Cache/artistEffect"
+    known_names = _collect_known_word_art_names(draft_root)
+    items: list[dict[str, Any]] = []
+
+    if artist_root.is_dir():
+        for eid_dir in sorted(artist_root.iterdir()):
+            if not eid_dir.is_dir():
+                continue
+            eid = eid_dir.name
+            candidates = [
+                p for p in eid_dir.glob("*/effectStyle.json") if p.is_file()
+            ]
+            if not candidates:
+                continue
+            es_path = max(candidates, key=lambda p: p.stat().st_mtime)
+            hash_dir = es_path.parent
+            try:
+                es_data = json.loads(es_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            fill_content = (es_data.get("fill") or {}).get("content") or {}
+            render_type = str(fill_content.get("render_type") or "solid")
+            fill_hex = ""
+            if render_type == "solid":
+                fill_hex = _rgb_to_hex((fill_content.get("solid") or {}).get("color"))
+            elif render_type == "gradient":
+                g_colors = (fill_content.get("gradient") or {}).get("color") or []
+                if g_colors:
+                    fill_hex = "->".join(c for c in (_rgb_to_hex(x) for x in g_colors[:2]) if c)
+            cover = hash_dir / "cover_icon.png"
+            items.append({
+                "effect_id": eid,
+                "name": known_names.get(eid, ""),
+                "render_type": render_type,
+                "fill_color": fill_hex,
+                "strokes": len(es_data.get("strokes") or []),
+                "shadows": len(es_data.get("shadows") or []),
+                "has_cover_icon": cover.is_file(),
+                "cover_icon": str(cover) if cover.is_file() else "",
+                "path": str(hash_dir),
+                "mtime": round(es_path.stat().st_mtime, 1),
+            })
+
+    items.sort(key=lambda x: (-x["mtime"], x["effect_id"]))
+    payload = {
+        "ok": True,
+        "user_data_root": str(user_data),
+        "artist_effect_dir": str(artist_root),
+        "count": len(items),
+        "word_arts": items,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Found {len(items)} cached JianYing native word-art(s) in {artist_root}")
+        for it in items:
+            nm = f" ({it['name']})" if it["name"] else ""
+            print(
+                f"  - {it['effect_id']}{nm}: type={it['render_type']} "
+                f"fill={it['fill_color'] or '-'} strokes={it['strokes']} shadows={it['shadows']}"
+            )
+    return 0
+
+
+def cmd_list_music(args: argparse.Namespace) -> int:
+    draft_root = Path(args.root).expanduser()
+    user_data = _default_user_data_root(draft_root, args.user_data)
+    music_root = user_data / "Cache/music"
+    audio_exts = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+    meta_by_file: dict[str, dict[str, Any]] = {}
+
+    cfg_path = music_root / "downLoadcfg"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            for row in cfg.get("list") or []:
+                if isinstance(row, dict) and row.get("path"):
+                    meta_by_file[str(row["path"])] = row
+        except Exception:
+            pass
+
+    ffprobe_bin = None
+    if args.probe:
+        try:
+            ffprobe_bin = _find_binary("ffprobe")
+        except FileNotFoundError:
+            ffprobe_bin = None
+
+    items: list[dict[str, Any]] = []
+    if music_root.is_dir():
+        for f in music_root.iterdir():
+            if not f.is_file() or f.suffix.lower() not in audio_exts:
+                continue
+            row = meta_by_file.get(f.name, {})
+            beat_file = music_root / f"{f.stem}.beat"
+            entry: dict[str, Any] = {
+                "filename": f.name,
+                "path": str(f.resolve()),
+                "resource_id": str(row.get("resourceId") or ""),
+                "size_kb": round(f.stat().st_size / 1024.0, 1),
+                "has_beat_file": beat_file.is_file(),
+                "beat_path": str(beat_file.resolve()) if beat_file.is_file() else "",
+                "mtime": round(f.stat().st_mtime, 1),
+            }
+            if ffprobe_bin:
+                proc = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-v", "error",
+                        "-show_entries", "format=duration:stream=sample_rate,channels",
+                        "-of", "json",
+                        str(f),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if proc.returncode == 0:
+                    try:
+                        pr = json.loads(proc.stdout)
+                        dur = pr.get("format", {}).get("duration")
+                        if dur is not None:
+                            entry["duration_sec"] = round(float(dur), 2)
+                        streams = pr.get("streams") or []
+                        if streams:
+                            sr = streams[0].get("sample_rate")
+                            if sr:
+                                entry["sample_rate"] = int(sr)
+                    except Exception:
+                        pass
+            items.append(entry)
+
+    items.sort(key=lambda x: (-x["mtime"], x["filename"]))
+    if args.limit > 0:
+        items = items[: args.limit]
+    payload = {
+        "ok": True,
+        "user_data_root": str(user_data),
+        "music_cache_dir": str(music_root),
+        "count": len(items),
+        "tracks": items,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Found {len(items)} cached JianYing music track(s) in {music_root}")
+        for it in items:
+            dur = f" {it['duration_sec']}s" if "duration_sec" in it else ""
+            beat = " [beat]" if it["has_beat_file"] else ""
+            rid = f" id={it['resource_id']}" if it["resource_id"] else ""
+            print(f"  - {it['filename']}{dur} ({it['size_kb']} KB){beat}{rid}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cross-platform utilities for jianying-auto (macOS & Windows).")
     parser.add_argument("--root", default=str(DEFAULT_DRAFT_ROOT), help="JianyingPro draft root directory.")
@@ -1350,6 +1556,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--allow-missing", action="store_true", help="Do not fail if some roster leaders are absent.")
     p_cl.add_argument("--json", action="store_true", help="Print JSON output.")
     p_cl.set_defaults(func=cmd_check_leaders)
+
+    p_wa = sub.add_parser("list-word-arts", help="List locally cached JianYing native word-arts (Cache/artistEffect) across macOS & Windows.")
+    p_wa.add_argument("--user-data", help="Optional override for JianyingPro User Data directory.")
+    p_wa.add_argument("--json", action="store_true", help="Print JSON output.")
+    p_wa.set_defaults(func=cmd_list_word_arts)
+
+    p_mu = sub.add_parser("list-music", help="List locally cached JianYing music library tracks (Cache/music) across macOS & Windows.")
+    p_mu.add_argument("--user-data", help="Optional override for JianyingPro User Data directory.")
+    p_mu.add_argument("--probe", action="store_true", help="Run ffprobe to include duration_sec and sample_rate.")
+    p_mu.add_argument("--limit", type=int, default=50, help="Max tracks to return (0 = all, default: 50).")
+    p_mu.add_argument("--json", action="store_true", help="Print JSON output.")
+    p_mu.set_defaults(func=cmd_list_music)
 
     return parser
 
