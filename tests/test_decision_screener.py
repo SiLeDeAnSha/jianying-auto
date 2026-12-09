@@ -167,6 +167,45 @@ class TestDecisionScreenerStandalone(unittest.TestCase):
             self.assertEqual(res2["negative_count"], 1)
             self.assertTrue(cal_path.exists())
 
+    def test_webui_server_and_video_range_streaming(self) -> None:
+        import threading
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_root = Path(td)
+            run_dir = runs_root / "demo_run"
+            run_dir.mkdir()
+            fake_vid = run_dir / "sample.mp4"
+            fake_vid.write_bytes(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            item = _make_item("clip_001", "sample.mp4", str(fake_vid))
+            (run_dir / "raw_decisions.json").write_text(
+                json.dumps({"source_dir": str(run_dir), "default_preset": "promo_hype", "rubric": self.rubric, "items": [item]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            srv = ds.create_webui_server(runs_root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/api/runs", timeout=5) as r:
+                    runs = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(runs), 1)
+                    self.assertEqual(runs[0]["name"], "demo_run")
+
+                req = urllib.request.Request(
+                    f"{base}/api/video?run=demo_run&clip_id=clip_001&mode=orig",
+                    headers={"Range": "bytes=10-19"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.status, 206)
+                    self.assertEqual(r.read(), b"ABCDEFGHIJ")
+                    self.assertEqual(r.headers.get("Accept-Ranges"), "bytes")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

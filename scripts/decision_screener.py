@@ -18,13 +18,18 @@ import base64
 import concurrent.futures
 import csv
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import mimetypes
 import os
 from pathlib import Path
+import re
 import shutil
+import webbrowser
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -39,6 +44,7 @@ FILES_BASE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mts", ".m2ts", ".webm"}
 TIER_TO_QUALITY = {"S": 5, "A": 4, "B": 3, "C": 2, "D": 1}
+_FFMPEG_SEM = threading.Semaphore(2)
 
 DEFAULT_RUBRIC_JSON = r"""{
   "schema_version": "1.1.0",
@@ -446,7 +452,7 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>jianying-auto 通用选片评分台 · Gemini Decision 1</title>
+<title>jianying-auto 通用选片评分控制台 · Gemini Decision 1</title>
 <style>
   :root {
     --bg: #0f1115;
@@ -464,52 +470,45 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
+    margin: 0; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
-    font-size: 13px;
-    line-height: 1.45;
+    font-size: 13px; line-height: 1.45;
   }
   header {
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    background: rgba(15, 17, 21, 0.94);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border);
-    padding: 12px 20px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    align-items: center;
-    justify-content: space-between;
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(15, 17, 21, 0.95); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border); padding: 10px 18px;
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; }
   .brand .meta { color: var(--muted); font-size: 12px; }
+  .server-controls { display: none; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .server-controls.active { display: flex; }
+  .server-controls select {
+    background: var(--card); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; max-width: 240px;
+  }
   .preset-bar { display: flex; flex-wrap: wrap; gap: 6px; }
   .preset-btn {
-    border: 1px solid var(--border);
-    background: var(--panel);
-    color: var(--text);
-    padding: 6px 11px;
-    border-radius: 7px;
-    cursor: pointer;
-    font-size: 12px;
-    transition: all .15s;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 12px; transition: all .15s;
   }
   .preset-btn:hover { border-color: var(--accent); }
   .preset-btn.active { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
-  .layout { display: grid; grid-template-columns: 290px 1fr; min-height: calc(100vh - 60px); }
+  .job-banner {
+    display: none; background: #182030; border-bottom: 1px solid #2c3f63;
+    padding: 8px 18px; font-size: 12px; color: #bfdbfe;
+    align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .job-banner.active { display: flex; }
+  .job-progress-wrap { flex: 1; max-width: 360px; background: #0d121d; height: 8px; border-radius: 4px; overflow: hidden; }
+  .job-progress-bar { height: 100%; background: var(--accent); transition: width .3s; }
+  .layout { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 56px); }
   aside {
-    background: var(--panel);
-    border-right: 1px solid var(--border);
-    padding: 16px;
-    overflow-y: auto;
-    max-height: calc(100vh - 60px);
-    position: sticky;
-    top: 60px;
+    background: var(--panel); border-right: 1px solid var(--border);
+    padding: 15px; overflow-y: auto; max-height: calc(100vh - 56px);
+    position: sticky; top: 56px;
   }
   aside h2 { margin: 0 0 8px 0; font-size: 13px; color: var(--accent); letter-spacing: 0.4px; }
   .preset-desc { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
@@ -521,53 +520,44 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
   input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; }
   .aside-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
   .btn {
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
-    padding: 6px 10px;
-    border-radius: 6px;
-    cursor: pointer;
-    font-size: 12px;
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
   }
   .btn:hover { border-color: var(--accent); }
   .btn.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
   main { padding: 16px 20px 96px; }
   .stats-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
   .stat-pill {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px;
   }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
   .toolbar select, .toolbar input[type=text] {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    color: var(--text);
-    padding: 6px 9px;
-    border-radius: 6px;
-    font-size: 12px;
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 9px; border-radius: 6px; font-size: 12px;
   }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
   .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; display: flex; flex-direction: column;
   }
   .card:hover { border-color: #465066; }
   .card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .thumb-wrap { position: relative; background: #08090c; aspect-ratio: 16 / 9; overflow: hidden; cursor: pointer; }
   .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .play-overlay {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.18); opacity: 0; transition: opacity .15s;
+  }
+  .thumb-wrap:hover .play-overlay { opacity: 1; }
+  .play-circle {
+    width: 46px; height: 46px; border-radius: 50%; background: rgba(15,17,21,0.82);
+    border: 2px solid var(--accent); color: #fff; font-size: 18px;
+    display: flex; align-items: center; justify-content: center; padding-left: 3px;
+  }
   .tier-badge {
-    position: absolute; top: 8px; left: 8px;
+    position: absolute; top: 8px; left: 8px; z-index: 2;
     padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 12px; color: #111;
     font-variant-numeric: tabular-nums;
   }
@@ -577,11 +567,11 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .tier-C { background: var(--tier-c); }
   .tier-D { background: var(--tier-d); color: #fff; }
   .dur-badge {
-    position: absolute; bottom: 8px; right: 8px;
+    position: absolute; bottom: 8px; right: 8px; z-index: 2;
     background: rgba(0,0,0,0.75); color: #fff; padding: 2px 6px; border-radius: 4px;
     font-size: 11px; font-variant-numeric: tabular-nums;
   }
-  .pick-box { position: absolute; top: 8px; right: 8px; width: 20px; height: 20px; accent-color: var(--accent); cursor: pointer; }
+  .pick-box { position: absolute; top: 8px; right: 8px; z-index: 3; width: 20px; height: 20px; accent-color: var(--accent); cursor: pointer; }
   .card-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 7px; flex: 1; }
   .filename { font-weight: 600; font-size: 13px; word-break: break-all; display: flex; justify-content: space-between; gap: 6px; }
   .tags { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -591,7 +581,8 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .mini-bars { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; font-size: 11px; color: var(--muted); }
   .mini-metric { background: #141820; border-radius: 5px; padding: 4px 6px; text-align: center; }
   .mini-metric b { display: block; color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .details-toggle { font-size: 11px; color: var(--muted); cursor: pointer; margin-top: auto; user-select: none; }
+  .card-footer-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: auto; }
+  .details-toggle { font-size: 11px; color: var(--muted); cursor: pointer; user-select: none; }
   .details-toggle:hover { color: var(--accent); }
   .detail-panel { display: none; border-top: 1px solid var(--border); padding-top: 8px; font-size: 11px; }
   .detail-panel.open { display: block; }
@@ -600,31 +591,80 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .prob-bar-fill { height: 100%; background: var(--accent); }
   .prob-bar-fill.danger { background: var(--tier-d); }
   .floating-bar {
-    position: fixed; bottom: 16px; right: 20px; left: 310px;
+    position: fixed; bottom: 16px; right: 20px; left: 300px;
     background: rgba(22, 25, 32, 0.96); border: 1px solid var(--accent);
     border-radius: 10px; padding: 10px 14px; display: flex; flex-wrap: wrap;
     gap: 10px; align-items: center; justify-content: space-between;
     box-shadow: 0 10px 30px rgba(0,0,0,0.5); z-index: 30;
   }
-  .toast {
-    position: fixed; top: 72px; right: 20px; background: #10b981; color: #06281e;
-    padding: 8px 14px; border-radius: 7px; font-weight: 600; display: none; z-index: 40;
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; z-index: 60;
+    background: rgba(5, 7, 10, 0.86); backdrop-filter: blur(6px);
+    align-items: center; justify-content: center; padding: 20px;
   }
-  @media (max-width: 900px) {
+  .modal-backdrop.open { display: flex; }
+  .player-dialog {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(1140px, 96vw); max-height: 92vh; overflow: hidden;
+    display: grid; grid-template-columns: 1fr 320px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.7);
+  }
+  .player-left { background: #050608; display: flex; flex-direction: column; }
+  .player-topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 14px; background: #11141b; border-bottom: 1px solid var(--border);
+  }
+  .player-video-wrap { flex: 1; display: flex; align-items: center; justify-content: center; background: #000; min-height: 360px; }
+  .player-video-wrap video { width: 100%; max-height: 70vh; background: #000; outline: none; }
+  .player-controls-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 14px; background: #11141b; border-top: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .player-right {
+    padding: 14px; overflow-y: auto; max-height: 92vh; border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .scan-dialog {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(520px, 94vw); padding: 18px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .form-row { display: flex; flex-direction: column; gap: 5px; }
+  .form-row label { font-size: 12px; color: var(--muted); }
+  .form-row input, .form-row select {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 8px 10px; border-radius: 6px; font-size: 13px;
+  }
+  .toast {
+    position: fixed; top: 68px; right: 20px; background: #10b981; color: #06281e;
+    padding: 8px 14px; border-radius: 7px; font-weight: 600; display: none; z-index: 80;
+  }
+  @media (max-width: 960px) {
     .layout { grid-template-columns: 1fr; }
     aside { position: static; max-height: none; border-right: none; border-bottom: 1px solid var(--border); }
     .floating-bar { left: 16px; right: 16px; }
+    .player-dialog { grid-template-columns: 1fr; max-height: 95vh; overflow-y: auto; }
+    .player-right { border-left: none; border-top: 1px solid var(--border); max-height: none; }
   }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <h1>jianying-auto 通用选片评分台</h1>
+    <h1>jianying-auto 选片控制台</h1>
+    <div class="server-controls" id="serverControls">
+      <select id="runSelect" title="切换已审核项目"></select>
+      <button class="btn primary" id="openScanModalBtn">+ 扫描新目录</button>
+      <button class="btn" id="refreshRunBtn">刷新</button>
+    </div>
     <span class="meta" id="headerMeta"></span>
   </div>
   <div class="preset-bar" id="presetBar"></div>
 </header>
+
+<div class="job-banner" id="jobBanner">
+  <span id="jobText">正在扫描...</span>
+  <div class="job-progress-wrap"><div class="job-progress-bar" id="jobBar" style="width:0%"></div></div>
+</div>
 
 <div class="layout">
   <aside>
@@ -686,38 +726,115 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="btn primary" id="copySymlinkBtn">复制一键软链命令（导入剪映）</button>
   </div>
 </div>
+
+<div class="modal-backdrop" id="playerModal">
+  <div class="player-dialog">
+    <div class="player-left">
+      <div class="player-topbar">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span class="tier-badge" id="modalTier" style="position:static;"></span>
+          <b id="modalTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></b>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="btn" id="modeOrigBtn">高清原片</button>
+          <button class="btn" id="modeProxyBtn">轻量代理(H.264)</button>
+          <button class="btn" id="closePlayerBtn">关闭 (Esc)</button>
+        </div>
+      </div>
+      <div class="player-video-wrap">
+        <video id="modalVideo" controls playsinline preload="metadata"></video>
+      </div>
+      <div class="player-controls-bar">
+        <div style="display:flex;gap:8px;">
+          <button class="btn" id="prevClipBtn">← 上一条</button>
+          <button class="btn" id="nextClipBtn">下一条 →</button>
+        </div>
+        <span id="modalHint" style="color:var(--muted);font-size:12px;">快捷键：Space 播放/暂停 · ←/→ 切镜头 · P 勾选 · Esc 关闭</span>
+        <button class="btn primary" id="modalPickBtn">勾选素材 (P)</button>
+      </div>
+    </div>
+    <div class="player-right">
+      <div id="modalTags" class="tags"></div>
+      <div id="modalMiniBars" class="mini-bars"></div>
+      <div id="modalScoreFormula" style="font-size:12px;color:var(--muted);"></div>
+      <div id="modalDetails"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="scanModal">
+  <div class="scan-dialog">
+    <h2 style="margin:0;font-size:15px;color:var(--accent);">扫描新素材目录（Gemini Decision 1）</h2>
+    <div class="form-row">
+      <label>本地视频文件夹路径</label>
+      <div style="display:flex;gap:8px;">
+        <input type="text" id="scanDirInput" placeholder="/Users/你的用户名/Desktop/素材目录" style="flex:1;" />
+        <button class="btn" id="pickFolderBtn">选择文件夹…</button>
+      </div>
+    </div>
+    <div class="form-row">
+      <label>项目名称（留空则使用文件夹名）</label>
+      <input type="text" id="scanNameInput" placeholder="可选，例如：飞盘_1209" />
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+      <div class="form-row">
+        <label>默认权重预设</label>
+        <select id="scanPresetSelect"></select>
+      </div>
+      <div class="form-row">
+        <label>并发线程数</label>
+        <select id="scanWorkersSelect">
+          <option value="4">4 并发</option>
+          <option value="6" selected>6 并发（推荐）</option>
+          <option value="8">8 并发</option>
+        </select>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+      <button class="btn" id="cancelScanBtn">取消</button>
+      <button class="btn primary" id="startScanBtn">开始审核</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
-const DATA = __EMBEDDED_DATA__;
-const RUBRIC = DATA.rubric;
-const QMETA = RUBRIC.questions;
+let DATA = __EMBEDDED_DATA__;
+let RUBRIC = DATA.rubric;
+let QMETA = RUBRIC.questions;
+const IS_SERVER = location.protocol === 'http:' || location.protocol === 'https:';
 
+let currentRunName = DATA.run_name || '';
 let activePreset = DATA.default_preset || Object.keys(RUBRIC.presets)[0];
 let workingWeights = {};
 let workingPenalties = {};
 let workingBonuses = {};
 const selectedIds = new Set();
 
-function deepClone(obj) { return JSON.parse(JSON.stringify(obj)); }
+let modalFilteredList = [];
+let modalIndex = -1;
+let modalVideoMode = 'orig';
 
-function loadPreset(name) {
-  activePreset = name;
-  const p = RUBRIC.presets[name];
-  workingWeights = deepClone(p.weights || {});
-  workingPenalties = deepClone(p.penalties || {});
-  workingBonuses = deepClone(p.bonuses || {});
-  renderPresetBar();
-  renderSliders();
-  renderAll();
-}
+function deepClone(obj) { return JSON.parse(JSON.stringify(obj)); }
 
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(el._t);
-  el._t = setTimeout(() => { el.style.display = 'none'; }, 2400);
+  el._t = setTimeout(() => { el.style.display = 'none'; }, 2600);
+}
+
+function loadPreset(name) {
+  activePreset = RUBRIC.presets[name] ? name : Object.keys(RUBRIC.presets)[0];
+  const p = RUBRIC.presets[activePreset];
+  workingWeights = deepClone(p.weights || {});
+  workingPenalties = deepClone(p.penalties || {});
+  workingBonuses = deepClone(p.bonuses || {});
+  renderPresetBar();
+  renderSliders();
+  renderAll();
 }
 
 function stretchScore(score15) {
@@ -744,9 +861,7 @@ function scoreItem(item) {
   let bonusTotal = 0;
   for (const [qid, cmap] of Object.entries(workingBonuses)) {
     const a = ans[qid];
-    if (a && a.type === 'choice' && cmap[a.choice] !== undefined) {
-      bonusTotal += Number(cmap[a.choice]);
-    }
+    if (a && a.type === 'choice' && cmap[a.choice] !== undefined) bonusTotal += Number(cmap[a.choice]);
   }
 
   let penaltyTotal = 0;
@@ -754,9 +869,7 @@ function scoreItem(item) {
     const pwf = Number(pw);
     if (pwf <= 0 || !ans[qid]) continue;
     const prob = Number(ans[qid].noul || 0);
-    if (prob >= 0.25) {
-      penaltyTotal += pwf * ((prob - 0.25) / 0.75);
-    }
+    if (prob >= 0.25) penaltyTotal += pwf * ((prob - 0.25) / 0.75);
   }
 
   const durRules = RUBRIC.duration_rules || {};
@@ -778,10 +891,8 @@ function scoreItem(item) {
 
   const th = RUBRIC.tier_thresholds || { S: 74, A: 58, B: 42, C: 26 };
   let tier = 'D';
-  if (vetoReasons.length) {
-    tier = 'D';
-    finalScore = Math.min(finalScore, 24.0);
-  } else if (finalScore >= th.S) tier = 'S';
+  if (vetoReasons.length) { tier = 'D'; finalScore = Math.min(finalScore, 24.0); }
+  else if (finalScore >= th.S) tier = 'S';
   else if (finalScore >= th.A) tier = 'A';
   else if (finalScore >= th.B) tier = 'B';
   else if (finalScore >= th.C) tier = 'C';
@@ -796,6 +907,22 @@ function choiceLabel(item, qid) {
   return map[a.choice] || a.choice;
 }
 
+function thumbSrc(item) {
+  if (IS_SERVER && currentRunName) {
+    const base = (item.thumb_rel || '').split('/').pop();
+    return `/thumbs/${encodeURIComponent(currentRunName)}/${encodeURIComponent(base)}`;
+  }
+  return item.thumb_rel;
+}
+
+function videoUrl(item, mode) {
+  if (IS_SERVER && currentRunName) {
+    return `/api/video?run=${encodeURIComponent(currentRunName)}&clip_id=${encodeURIComponent(item.clip_id)}&mode=${mode}`;
+  }
+  const p = (mode === 'proxy' && item.proxy_path) ? item.proxy_path : item.abs_path;
+  return 'file://' + encodeURI(p);
+}
+
 function renderPresetBar() {
   const bar = document.getElementById('presetBar');
   bar.innerHTML = '';
@@ -806,7 +933,7 @@ function renderPresetBar() {
     btn.onclick = () => loadPreset(k);
     bar.appendChild(btn);
   }
-  document.getElementById('presetDesc').textContent = RUBRIC.presets[activePreset].description || '';
+  document.getElementById('presetDesc').textContent = (RUBRIC.presets[activePreset] || {}).description || '';
 }
 
 function renderSliders() {
@@ -822,11 +949,7 @@ function renderSliders() {
       <input type="range" min="0" max="${maxVal}" step="1" value="${obj[qid]}" />`;
     const input = row.querySelector('input');
     const valSpan = row.querySelector('.val');
-    input.oninput = () => {
-      obj[qid] = Number(input.value);
-      valSpan.textContent = input.value;
-      renderAll();
-    };
+    input.oninput = () => { obj[qid] = Number(input.value); valSpan.textContent = input.value; renderAll(); };
     container.appendChild(row);
   };
   for (const qid of Object.keys(workingWeights)) makeSlider(posWrap, workingWeights, qid, 60);
@@ -834,19 +957,26 @@ function renderSliders() {
 }
 
 function populateFilters() {
-  const fill = (selId, qid) => {
+  const fill = (selId, qid, firstLabel) => {
     const sel = document.getElementById(selId);
+    sel.innerHTML = `<option value="">${firstLabel}</option>`;
     const map = (QMETA[qid] && QMETA[qid].labels_zh) || {};
     for (const [k, v] of Object.entries(map)) {
       const opt = document.createElement('option');
-      opt.value = k;
-      opt.textContent = v;
-      sel.appendChild(opt);
+      opt.value = k; opt.textContent = v; sel.appendChild(opt);
     }
   };
-  fill('roleFilter', 'subject_role');
-  fill('scaleFilter', 'shot_scale');
-  fill('motionFilter', 'camera_motion');
+  fill('roleFilter', 'subject_role', '全部主体');
+  fill('scaleFilter', 'shot_scale', '全部景别');
+  fill('motionFilter', 'camera_motion', '全部运镜');
+  const sp = document.getElementById('scanPresetSelect');
+  sp.innerHTML = '';
+  for (const [k, p] of Object.entries(RUBRIC.presets)) {
+    const opt = document.createElement('option');
+    opt.value = k; opt.textContent = p.name_zh;
+    if (k === activePreset) opt.selected = true;
+    sp.appendChild(opt);
+  }
 }
 
 function getFilteredScored() {
@@ -858,7 +988,7 @@ function getFilteredScored() {
   const onlySel = document.getElementById('onlySelected').checked;
   const sortBy = document.getElementById('sortBy').value;
 
-  const list = DATA.items.map(item => ({ item, sc: scoreItem(item) }));
+  const list = (DATA.items || []).map(item => ({ item, sc: scoreItem(item) }));
   const filtered = list.filter(({ item, sc }) => {
     if (tierF && sc.tier !== tierF) return false;
     if (roleF && (item.answers.subject_role || {}).choice !== roleF) return false;
@@ -883,6 +1013,111 @@ function getFilteredScored() {
   return { all: list, filtered };
 }
 
+function buildDetailRowsHtml(item) {
+  const ans = item.answers || {};
+  return Object.entries(QMETA).map(([qid, meta]) => {
+    const a = ans[qid];
+    if (!a) return '';
+    let pct = 0, valText = '', danger = false;
+    if (a.type === 'noul') {
+      pct = Math.round(a.noul * 100);
+      valText = `${pct}%`;
+      danger = meta.group === 'technical_gate' || qid === 'speech_has_ng' || qid === 'has_privacy_leak';
+    } else if (a.type === 'score') {
+      pct = Math.round(stretchScore(a.score_1_5) * 100);
+      valText = `${a.score_1_5}/5`;
+    } else {
+      pct = Math.round(a.confidence * 100);
+      valText = (meta.labels_zh && meta.labels_zh[a.choice]) || a.choice;
+    }
+    return `<div class="prob-row"><span>${meta.label_zh || qid}</span><div class="prob-bar-bg"><div class="prob-bar-fill ${danger ? 'danger' : ''}" style="width:${pct}%"></div></div><span style="text-align:right">${valText}</span></div>`;
+  }).join('');
+}
+
+function buildBadgesHtml(item) {
+  const ans = item.answers || {};
+  const warns = [], goods = [];
+  for (const [k, label] of [['is_out_of_focus','虚焦'],['is_shaky','抖动'],['bad_exposure','曝光差'],['has_obstruction_flaw','遮挡/穿帮'],['speech_has_ng','口播NG'],['has_privacy_leak','隐私露出']]) {
+    const p = (ans[k] || {}).noul || 0;
+    if (p >= 0.45) warns.push(`${label} ${Math.round(p*100)}%`);
+  }
+  for (const [k, label] of [['has_usable_speech','有效人声'],['has_establishing_info','背景交代'],['has_atmosphere_audio','现场氛围']]) {
+    const p = (ans[k] || {}).noul || 0;
+    if (p >= 0.60) goods.push(`${label} ${Math.round(p*100)}%`);
+  }
+  return `
+    <span class="tag">${choiceLabel(item, 'subject_role')}</span>
+    <span class="tag">${choiceLabel(item, 'shot_scale')}</span>
+    <span class="tag">${choiceLabel(item, 'camera_motion')}</span>
+    <span class="tag">${choiceLabel(item, 'lighting_env')}</span>
+    ${goods.map(g => `<span class="tag good">${g}</span>`).join('')}
+    ${warns.map(w => `<span class="tag warn">${w}</span>`).join('')}
+  `;
+}
+
+function openPlayerAt(idx, list) {
+  modalFilteredList = list;
+  if (idx < 0 || idx >= modalFilteredList.length) return;
+  modalIndex = idx;
+  const { item, sc } = modalFilteredList[idx];
+  const ans = item.answers || {};
+  document.getElementById('playerModal').classList.add('open');
+
+  const tierEl = document.getElementById('modalTier');
+  tierEl.className = `tier-badge tier-${sc.tier}`;
+  tierEl.textContent = `${sc.tier} · ${sc.score_100.toFixed(1)}`;
+  document.getElementById('modalTitle').textContent = `${item.file}${item.segment_label ? ' [' + item.segment_label + ']' : ''} (${item.duration_sec}s · ${item.size_mb}MB)`;
+  document.getElementById('modalTags').innerHTML = buildBadgesHtml(item);
+  document.getElementById('modalMiniBars').innerHTML = `
+    <div class="mini-metric">质感<b>${(ans.visual_aesthetics||{}).score_1_5||'-'}</b></div>
+    <div class="mini-metric">张力<b>${(ans.action_energy||{}).score_1_5||'-'}</b></div>
+    <div class="mini-metric">钩子<b>${(ans.hook_potential||{}).score_1_5||'-'}</b></div>
+    <div class="mini-metric">可用<b>${(ans.overall_usability||{}).score_1_5||'-'}</b></div>
+  `;
+  document.getElementById('modalScoreFormula').textContent =
+    `基础分 ${sc.baseScore.toFixed(1)} + 奖励 ${sc.bonusTotal.toFixed(1)} - 扣分 ${sc.penaltyTotal.toFixed(1)} · 序号 ${idx + 1}/${modalFilteredList.length}`;
+  document.getElementById('modalDetails').innerHTML = buildDetailRowsHtml(item);
+  updateModalPickBtn();
+  loadModalVideo(item, modalVideoMode);
+}
+
+function updateModalPickBtn() {
+  if (modalIndex < 0 || !modalFilteredList[modalIndex]) return;
+  const cid = modalFilteredList[modalIndex].item.clip_id;
+  const btn = document.getElementById('modalPickBtn');
+  const picked = selectedIds.has(cid);
+  btn.textContent = picked ? '✓ 已勾选（点击取消）' : '勾选素材 (P)';
+  btn.className = picked ? 'btn' : 'btn primary';
+}
+
+function loadModalVideo(item, mode) {
+  modalVideoMode = mode;
+  document.getElementById('modeOrigBtn').className = mode === 'orig' ? 'btn primary' : 'btn';
+  document.getElementById('modeProxyBtn').className = mode === 'proxy' ? 'btn primary' : 'btn';
+  const vid = document.getElementById('modalVideo');
+  vid.onerror = () => {
+    if (modalVideoMode === 'orig') {
+      showToast('原片编码（如 10-bit HEVC）当前浏览器无法直解，已自动切换为 H.264 轻量代理播放');
+      loadModalVideo(item, 'proxy');
+    }
+  };
+  vid.src = videoUrl(item, mode);
+  if (item.start_sec && mode === 'orig') {
+    vid.onloadedmetadata = () => { vid.currentTime = Number(item.start_sec); vid.play().catch(()=>{}); };
+  } else {
+    vid.onloadedmetadata = () => { vid.play().catch(()=>{}); };
+  }
+}
+
+function closePlayer() {
+  const vid = document.getElementById('modalVideo');
+  vid.pause();
+  vid.removeAttribute('src');
+  vid.load();
+  document.getElementById('playerModal').classList.remove('open');
+  modalIndex = -1;
+}
+
 function renderAll() {
   const { all, filtered } = getFilteredScored();
   const counts = { S: 0, A: 0, B: 0, C: 0, D: 0 };
@@ -892,7 +1127,7 @@ function renderAll() {
     totalCost += Number(item.est_cost_usd || 0);
   }
   document.getElementById('headerMeta').textContent =
-    `${DATA.source_dir || ''} · 共 ${all.length} 条片段 · API 成本 $${totalCost.toFixed(5)}`;
+    `${DATA.source_dir || '暂无项目'} · 共 ${all.length} 条片段 · API 成本 $${totalCost.toFixed(5)}`;
 
   document.getElementById('statsRow').innerHTML = `
     <div class="stat-pill"><span class="dot" style="background:var(--tier-s)"></span>S 高光: <b>${counts.S}</b></div>
@@ -905,96 +1140,190 @@ function renderAll() {
 
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
+  if (!filtered.length) {
+    grid.innerHTML = `<div style="grid-column:1/-1;color:var(--muted);padding:40px;text-align:center;">暂无匹配素材。${IS_SERVER ? '点击顶部「+ 扫描新目录」开始审核。' : ''}</div>`;
+  }
 
-  for (const { item, sc } of filtered) {
+  filtered.forEach(({ item, sc }, idx) => {
     const ans = item.answers || {};
     const card = document.createElement('div');
     card.className = 'card' + (selectedIds.has(item.clip_id) ? ' selected' : '');
-
-    const warns = [];
-    for (const [k, label] of [['is_out_of_focus','虚焦'],['is_shaky','抖动'],['bad_exposure','曝光差'],['has_obstruction_flaw','遮挡/穿帮'],['speech_has_ng','口播NG'],['has_privacy_leak','隐私露出']]) {
-      const p = (ans[k] || {}).noul || 0;
-      if (p >= 0.45) warns.push(`${label} ${Math.round(p*100)}%`);
-    }
-    const goods = [];
-    for (const [k, label] of [['has_usable_speech','有效人声'],['has_establishing_info','背景交代'],['has_atmosphere_audio','现场氛围']]) {
-      const p = (ans[k] || {}).noul || 0;
-      if (p >= 0.60) goods.push(`${label} ${Math.round(p*100)}%`);
-    }
-
-    const detailRows = Object.entries(QMETA).map(([qid, meta]) => {
-      const a = ans[qid];
-      if (!a) return '';
-      let pct = 0, valText = '', danger = false;
-      if (a.type === 'noul') {
-        pct = Math.round(a.noul * 100);
-        valText = `${pct}%`;
-        danger = meta.group === 'technical_gate' || qid === 'speech_has_ng' || qid === 'has_privacy_leak';
-      } else if (a.type === 'score') {
-        pct = Math.round(stretchScore(a.score_1_5) * 100);
-        valText = `${a.score_1_5}/5`;
-      } else {
-        pct = Math.round(a.confidence * 100);
-        valText = (meta.labels_zh && meta.labels_zh[a.choice]) || a.choice;
-      }
-      return `<div class="prob-row"><span>${meta.label_zh || qid}</span><div class="prob-bar-bg"><div class="prob-bar-fill ${danger ? 'danger' : ''}" style="width:${pct}%"></div></div><span style="text-align:right">${valText}</span></div>`;
-    }).join('');
-
     card.innerHTML = `
-      <div class="thumb-wrap">
-        <img src="${item.thumb_rel}" loading="lazy" alt="${item.file}" />
+      <div class="thumb-wrap" title="点击预览播放视频">
+        <img src="${thumbSrc(item)}" loading="lazy" alt="${item.file}" />
+        <div class="play-overlay"><div class="play-circle">▶</div></div>
         <span class="tier-badge tier-${sc.tier}">${sc.tier} · ${sc.score_100.toFixed(1)}</span>
         <span class="dur-badge">${item.segment_label ? item.segment_label + ' · ' : ''}${item.duration_sec}s</span>
-        <input class="pick-box" type="checkbox" ${selectedIds.has(item.clip_id) ? 'checked' : ''} />
+        <input class="pick-box" type="checkbox" ${selectedIds.has(item.clip_id) ? 'checked' : ''} title="勾选素材" />
       </div>
       <div class="card-body">
         <div class="filename">
           <span>${item.file}</span>
           <span style="color:var(--muted);font-weight:400;font-size:11px;white-space:nowrap;">${item.size_mb}MB</span>
         </div>
-        <div class="tags">
-          <span class="tag">${choiceLabel(item, 'subject_role')}</span>
-          <span class="tag">${choiceLabel(item, 'shot_scale')}</span>
-          <span class="tag">${choiceLabel(item, 'camera_motion')}</span>
-          <span class="tag">${choiceLabel(item, 'lighting_env')}</span>
-          ${goods.map(g => `<span class="tag good">${g}</span>`).join('')}
-          ${warns.map(w => `<span class="tag warn">${w}</span>`).join('')}
-        </div>
+        <div class="tags">${buildBadgesHtml(item)}</div>
         <div class="mini-bars">
           <div class="mini-metric">质感<b>${(ans.visual_aesthetics||{}).score_1_5||'-'}</b></div>
           <div class="mini-metric">张力<b>${(ans.action_energy||{}).score_1_5||'-'}</b></div>
           <div class="mini-metric">钩子<b>${(ans.hook_potential||{}).score_1_5||'-'}</b></div>
           <div class="mini-metric">可用<b>${(ans.overall_usability||{}).score_1_5||'-'}</b></div>
         </div>
-        <div class="details-toggle">▸ 展开全部 18 项原始概率（基础 ${sc.baseScore.toFixed(1)} + 奖励 ${sc.bonusTotal.toFixed(1)} - 扣分 ${sc.penaltyTotal.toFixed(1)}）</div>
-        <div class="detail-panel">${detailRows}</div>
+        <div class="card-footer-row">
+          <span class="details-toggle">▸ 18 项明细（基础 ${sc.baseScore.toFixed(0)} + 奖 ${sc.bonusTotal.toFixed(0)} - 扣 ${sc.penaltyTotal.toFixed(0)}）</span>
+          <button class="btn play-btn-sm" style="padding:3px 8px;font-size:11px;">▶ 预览</button>
+        </div>
+        <div class="detail-panel">${buildDetailRowsHtml(item)}</div>
       </div>
     `;
-
     const chk = card.querySelector('.pick-box');
-    const toggleSel = () => {
+    chk.onclick = (e) => {
+      e.stopPropagation();
       if (selectedIds.has(item.clip_id)) selectedIds.delete(item.clip_id);
       else selectedIds.add(item.clip_id);
       renderAll();
     };
-    chk.onclick = (e) => { e.stopPropagation(); toggleSel(); };
-    card.querySelector('.thumb-wrap').onclick = toggleSel;
+    card.querySelector('.thumb-wrap').onclick = () => openPlayerAt(idx, filtered);
+    card.querySelector('.play-btn-sm').onclick = () => openPlayerAt(idx, filtered);
     const tog = card.querySelector('.details-toggle');
     const dp = card.querySelector('.detail-panel');
     tog.onclick = () => {
       const open = dp.classList.toggle('open');
-      tog.textContent = (open ? '▾ 收起' : '▸ 展开') + `全部 18 项原始概率（基础 ${sc.baseScore.toFixed(1)} + 奖励 ${sc.bonusTotal.toFixed(1)} - 扣分 ${sc.penaltyTotal.toFixed(1)}）`;
+      tog.textContent = (open ? '▾ 收起' : '▸ 18 项明细') + `（基础 ${sc.baseScore.toFixed(0)} + 奖 ${sc.bonusTotal.toFixed(0)} - 扣 ${sc.penaltyTotal.toFixed(0)}）`;
     };
     grid.appendChild(card);
-  }
+  });
   document.getElementById('selectionInfo').innerHTML = `已勾选 <b>${selectedIds.size}</b> 条素材`;
+}
+
+document.getElementById('closePlayerBtn').onclick = closePlayer;
+document.getElementById('playerModal').onclick = (e) => { if (e.target.id === 'playerModal') closePlayer(); };
+document.getElementById('prevClipBtn').onclick = () => { if (modalIndex > 0) openPlayerAt(modalIndex - 1, modalFilteredList); };
+document.getElementById('nextClipBtn').onclick = () => { if (modalIndex < modalFilteredList.length - 1) openPlayerAt(modalIndex + 1, modalFilteredList); };
+document.getElementById('modeOrigBtn').onclick = () => { if (modalIndex >= 0) loadModalVideo(modalFilteredList[modalIndex].item, 'orig'); };
+document.getElementById('modeProxyBtn').onclick = () => { if (modalIndex >= 0) loadModalVideo(modalFilteredList[modalIndex].item, 'proxy'); };
+document.getElementById('modalPickBtn').onclick = () => {
+  if (modalIndex < 0) return;
+  const cid = modalFilteredList[modalIndex].item.clip_id;
+  if (selectedIds.has(cid)) selectedIds.delete(cid); else selectedIds.add(cid);
+  updateModalPickBtn();
+  renderAll();
+};
+document.addEventListener('keydown', (e) => {
+  if (!document.getElementById('playerModal').classList.contains('open')) return;
+  if (e.key === 'Escape') closePlayer();
+  else if (e.key === 'ArrowLeft' && modalIndex > 0) { e.preventDefault(); openPlayerAt(modalIndex - 1, modalFilteredList); }
+  else if (e.key === 'ArrowRight' && modalIndex < modalFilteredList.length - 1) { e.preventDefault(); openPlayerAt(modalIndex + 1, modalFilteredList); }
+  else if (e.key === ' ' && e.target.tagName !== 'BUTTON') {
+    e.preventDefault();
+    const v = document.getElementById('modalVideo');
+    if (v.paused) v.play().catch(()=>{}); else v.pause();
+  } else if (e.key.toLowerCase() === 'p') {
+    document.getElementById('modalPickBtn').click();
+  }
+});
+
+async function refreshRunsList(autoSelect) {
+  if (!IS_SERVER) return;
+  const resp = await fetch('/api/runs');
+  const list = await resp.json();
+  const sel = document.getElementById('runSelect');
+  sel.innerHTML = '';
+  if (!list.length) {
+    sel.innerHTML = '<option value="">（尚无已扫描项目）</option>';
+    return;
+  }
+  for (const r of list) {
+    const opt = document.createElement('option');
+    opt.value = r.name;
+    opt.textContent = `${r.name} (${r.clip_count}条)`;
+    if (r.name === (autoSelect || currentRunName)) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (!currentRunName && list.length) await switchRun(list[0].name);
+}
+
+async function switchRun(name) {
+  if (!IS_SERVER || !name) return;
+  const resp = await fetch(`/api/run?name=${encodeURIComponent(name)}`);
+  if (!resp.ok) return showToast('加载项目失败');
+  DATA = await resp.json();
+  currentRunName = name;
+  RUBRIC = DATA.rubric;
+  QMETA = RUBRIC.questions;
+  selectedIds.clear();
+  populateFilters();
+  loadPreset(DATA.default_preset || activePreset);
+  const sel = document.getElementById('runSelect');
+  if (sel.value !== name) sel.value = name;
+}
+
+let lastJobDoneCount = -1;
+async function pollJobs() {
+  if (!IS_SERVER) return;
+  try {
+    const resp = await fetch('/api/jobs');
+    const jobs = await resp.json();
+    const active = jobs.find(j => j.status === 'running') || jobs[0];
+    const banner = document.getElementById('jobBanner');
+    if (active && active.status === 'running') {
+      banner.classList.add('active');
+      const pct = active.total > 0 ? Math.round((active.done / active.total) * 100) : 0;
+      document.getElementById('jobText').textContent =
+        `正在审核 [${active.run_name}]：${active.done}/${active.total} (${pct}%) · 失败 ${active.failed} · ${active.last_file || '准备中...'}`;
+      document.getElementById('jobBar').style.width = pct + '%';
+      if (active.done !== lastJobDoneCount && active.done > 0) {
+        lastJobDoneCount = active.done;
+        await refreshRunsList(active.run_name);
+        if (currentRunName === active.run_name || !currentRunName) await switchRun(active.run_name);
+      }
+    } else if (banner.classList.contains('active') && active) {
+      banner.classList.remove('active');
+      showToast(`项目 [${active.run_name}] 审核完成 (${active.done} 条)`);
+      await refreshRunsList(active.run_name);
+      await switchRun(active.run_name);
+    }
+  } catch (_) {}
+}
+
+if (IS_SERVER) {
+  document.getElementById('serverControls').classList.add('active');
+  document.getElementById('runSelect').onchange = (e) => switchRun(e.target.value);
+  document.getElementById('refreshRunBtn').onclick = async () => { await refreshRunsList(currentRunName); if (currentRunName) await switchRun(currentRunName); showToast('已刷新'); };
+  document.getElementById('openScanModalBtn').onclick = () => document.getElementById('scanModal').classList.add('open');
+  document.getElementById('cancelScanBtn').onclick = () => document.getElementById('scanModal').classList.remove('open');
+  document.getElementById('scanModal').onclick = (e) => { if (e.target.id === 'scanModal') document.getElementById('scanModal').classList.remove('open'); };
+  document.getElementById('pickFolderBtn').onclick = async () => {
+    const r = await fetch('/api/pick-folder', { method: 'POST' });
+    const d = await r.json();
+    if (d.ok && d.path) document.getElementById('scanDirInput').value = d.path;
+    else if (d.error) showToast(d.error);
+  };
+  document.getElementById('startScanBtn').onclick = async () => {
+    const dir = document.getElementById('scanDirInput').value.trim();
+    if (!dir) return showToast('请先填写或选择本地文件夹路径');
+    const body = {
+      dir,
+      run_name: document.getElementById('scanNameInput').value.trim(),
+      preset: document.getElementById('scanPresetSelect').value,
+      workers: Number(document.getElementById('scanWorkersSelect').value || 6),
+    };
+    const r = await fetch('/api/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!d.ok) return showToast(d.error || '启动失败');
+    document.getElementById('scanModal').classList.remove('open');
+    currentRunName = d.run_name;
+    lastJobDoneCount = -1;
+    showToast(`已启动审核任务：${d.run_name}`);
+    pollJobs();
+  };
+  refreshRunsList(currentRunName);
+  setInterval(pollJobs, 2000);
 }
 
 function getSelectedItems() {
   const { all } = getFilteredScored();
   return all.filter(({ item }) => selectedIds.has(item.clip_id));
 }
-
 document.getElementById('resetPresetBtn').onclick = () => { loadPreset(activePreset); showToast('已重置当前预设权重'); };
 document.getElementById('exportPresetBtn').onclick = async () => {
   const obj = { [activePreset + '_custom']: { name_zh: RUBRIC.presets[activePreset].name_zh + '（自定义）', weights: workingWeights, bonuses: workingBonuses, penalties: workingPenalties } };
@@ -1021,11 +1350,8 @@ document.getElementById('exportUpdatesBtn').onclick = () => {
     };
   });
   const blob = new Blob([JSON.stringify(updates, null, 2)], { type: 'application/json;charset=utf-8;' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `catalog_updates_${activePreset}.json`;
-  a.click();
-  showToast('已导出 catalog_updates.json，可用 catalog_tools.py annotate --updates 回写');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `catalog_updates_${activePreset}.json`; a.click();
+  showToast('已导出 catalog_updates.json');
 };
 document.getElementById('copyPathsBtn').onclick = async () => {
   const list = getSelectedItems();
@@ -1059,10 +1385,7 @@ document.getElementById('exportCsvBtn').onclick = () => {
     ].join(','));
   }
   const blob = new Blob(['\ufeff' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `selected_${activePreset}.csv`;
-  a.click();
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `selected_${activePreset}.csv`; a.click();
 };
 
 for (const id of ['tierFilter','roleFilter','scaleFilter','motionFilter','sortBy','onlySelected']) {
@@ -1074,11 +1397,7 @@ populateFilters();
 loadPreset(activePreset);
 </script>
 </body>
-</html>
-"""
-
-
-
+</html>"""
 
 def find_binary(name: str) -> str:
     import shutil
@@ -1532,20 +1851,40 @@ def build_proxy_and_thumb(
         if seg_dur is not None:
             base_cmd += ["-t", f"{seg_dur:.2f}"]
 
-        audio_tail = ["-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-movflags", "+faststart", str(proxy_path)]
+        tmp_proxy = proxy_path.with_suffix(".tmp.mp4")
+        audio_tail = ["-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-movflags", "+faststart", str(tmp_proxy)]
         enc_attempts: list[list[str]] = []
         if IS_MAC:
+            hw_base = [ffmpeg_bin, "-y", "-v", "error", "-hwaccel", "videotoolbox"]
+            if start_sec is not None:
+                hw_base += ["-ss", f"{start_sec:.2f}"]
+            hw_base += ["-i", str(src)]
+            if seg_dur is not None:
+                hw_base += ["-t", f"{seg_dur:.2f}"]
+            enc_attempts.append(hw_base + ["-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", "550k", "-pix_fmt", "yuv420p"] + audio_tail)
             enc_attempts.append(base_cmd + ["-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", "550k", "-pix_fmt", "yuv420p"] + audio_tail)
         enc_attempts.append(base_cmd + ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p"] + audio_tail)
 
         last_err = ""
         ok = False
-        for cmd in enc_attempts:
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode == 0 and proxy_path.exists() and proxy_path.stat().st_size > 0:
-                ok = True
-                break
-            last_err = proc.stderr.strip()[:300]
+        with _FFMPEG_SEM:
+            for cmd in enc_attempts:
+                if tmp_proxy.exists():
+                    try:
+                        tmp_proxy.unlink()
+                    except OSError:
+                        pass
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode == 0 and tmp_proxy.exists() and tmp_proxy.stat().st_size > 0:
+                    os.replace(tmp_proxy, proxy_path)
+                    ok = True
+                    break
+                last_err = proc.stderr.strip()[:300]
+            if not ok and tmp_proxy.exists():
+                try:
+                    tmp_proxy.unlink()
+                except OSError:
+                    pass
         if not ok:
             raise RuntimeError(f"ffmpeg proxy failed for {src.name}: {last_err}")
 
@@ -1667,6 +2006,7 @@ def evaluate_task(
         "orig_duration_sec": task["orig_duration_sec"],
         "size_mb": task["size_mb"],
         "proxy_mb": proxy_mb,
+        "proxy_path": str(proxy_path),
         "thumb_rel": f"thumbs/{thumb_path.name}",
         "proxy_sec": proxy_sec,
         "api_sec": api_sec,
@@ -2371,6 +2711,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
                         f"[{sc['tier']} {sc['score_100']:5.1f}] {shot_zh} | tok={it['input_tokens']} (${it['est_cost_usd']:.5f})",
                         flush=True,
                     )
+                    if done == 1 or done % 5 == 0:
+                        export_artifacts(items, rubric, args.preset, out_dir, source_label)
                 except Exception as exc:
                     errors.append({"clip_id": t["clip_id"], "error": str(exc)})
                     print(f"[{done}/{len(to_run)}] ERROR {t['clip_id']}: {exc}", file=sys.stderr, flush=True)
@@ -2484,6 +2826,331 @@ def cmd_dump_rubric(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _list_runs(runs_root: Path) -> list[dict[str, Any]]:
+    runs: list[dict[str, Any]] = []
+    if not runs_root.exists():
+        return runs
+    for child in sorted(runs_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        raw_p = child / "raw_decisions.json"
+        if child.is_dir() and raw_p.exists():
+            try:
+                d = json.loads(raw_p.read_text(encoding="utf-8-sig"))
+                runs.append(
+                    {
+                        "name": child.name,
+                        "source_dir": d.get("source_dir", ""),
+                        "clip_count": len(d.get("items") or []),
+                        "default_preset": d.get("default_preset", "promo_hype"),
+                        "generated_at": d.get("generated_at", ""),
+                    }
+                )
+            except Exception:
+                continue
+    return runs
+
+
+def _find_proxy_for_item(item: dict[str, Any], run_dir: Path) -> Path | None:
+    pp = item.get("proxy_path")
+    if pp and Path(pp).exists():
+        return Path(pp)
+    cache_dir = run_dir / ".proxy_cache"
+    if cache_dir.exists() and item.get("abs_path"):
+        stem = Path(item["abs_path"]).stem
+        matches = sorted(cache_dir.glob(f"{stem}_*.mp4"))
+        if matches:
+            return matches[0]
+    return None
+
+
+def create_webui_server(
+    runs_root: Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    rubric_path: Path | None = None,
+) -> ThreadingHTTPServer:
+    runs_root.mkdir(parents=True, exist_ok=True)
+    jobs: list[dict[str, Any]] = []
+    jobs_lock = threading.Lock()
+
+    def _run_bg_scan(job: dict[str, Any], folder: Path, run_name: str, preset: str, workers: int) -> None:
+        try:
+            api_key = resolve_api_key(None)
+            if not api_key:
+                raise RuntimeError("未检测到 Gemini API Key（请配置 GEMINI_API_KEY 或运行 gemini-api configure）")
+            rubric = load_rubric(rubric_path, None)
+            ffmpeg_bin = find_binary("ffmpeg")
+            ffprobe_bin = find_binary("ffprobe")
+            files = _collect_dir_videos(folder, None, False, None)
+            tasks = _expand_dir_tasks(folder, files, ffprobe_bin, 180.0, 45.0)
+            if not tasks:
+                raise RuntimeError(f"目录内未找到支持的视频文件：{folder}")
+
+            out_dir = runs_root / run_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            raw_json_path = out_dir / "raw_decisions.json"
+            cache_dir = out_dir / ".proxy_cache"
+            thumb_dir = out_dir / "thumbs"
+
+            existing: dict[str, dict[str, Any]] = {}
+            if raw_json_path.exists():
+                try:
+                    for it in (json.loads(raw_json_path.read_text(encoding="utf-8-sig")).get("items") or []):
+                        existing[it["clip_id"]] = it
+                except Exception:
+                    pass
+
+            to_run = [t for t in tasks if t["clip_id"] not in existing]
+            items = [existing[t["clip_id"]] for t in tasks if t["clip_id"] in existing]
+            with jobs_lock:
+                job["total"] = len(tasks)
+                job["done"] = len(items)
+
+            api_questions = build_api_questions(rubric)
+            if to_run:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                    fmap = {
+                        pool.submit(
+                            evaluate_task, t, api_key, api_questions, rubric, cache_dir, thumb_dir, ffmpeg_bin, ffprobe_bin, "low", 2
+                        ): t
+                        for t in to_run
+                    }
+                    for fut in concurrent.futures.as_completed(fmap):
+                        t = fmap[fut]
+                        try:
+                            it = fut.result()
+                            items.append(it)
+                            with jobs_lock:
+                                job["done"] += 1
+                                job["last_file"] = it["file"]
+                            if job["done"] == 1 or job["done"] % 3 == 0:
+                                export_artifacts(items, rubric, preset, out_dir, str(folder))
+                        except Exception as exc:
+                            with jobs_lock:
+                                job["failed"] += 1
+                                job["last_file"] = f"ERROR: {t['clip_id']} ({exc})"
+            export_artifacts(items, rubric, preset, out_dir, str(folder))
+            updates = build_catalog_updates(items, rubric, preset, auto_exclude_d=True)
+            (out_dir / "updates.json").write_text(json.dumps(updates, ensure_ascii=False, indent=2), encoding="utf-8")
+            with jobs_lock:
+                job["status"] = "completed"
+        except Exception as exc:
+            with jobs_lock:
+                job["status"] = "failed"
+                job["error"] = str(exc)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _stream_file(self, file_path: Path, content_type: str | None = None) -> None:
+            if not file_path.exists() or not file_path.is_file():
+                self.send_error(404, "File not found")
+                return
+            size = file_path.stat().st_size
+            ctype = content_type or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+            range_hdr = self.headers.get("Range")
+            start, end = 0, size - 1
+            status = 200
+            if range_hdr and range_hdr.startswith("bytes="):
+                m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+                if m:
+                    s_str, e_str = m.group(1), m.group(2)
+                    if s_str:
+                        start = int(s_str)
+                        end = int(e_str) if e_str else size - 1
+                    elif e_str:
+                        start = max(0, size - int(e_str))
+                        end = size - 1
+                    start = max(0, min(start, size - 1))
+                    end = max(start, min(end, size - 1))
+                    status = 206
+
+            length = end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            try:
+                with file_path.open("rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                runs = _list_runs(runs_root)
+                if runs:
+                    first = runs[0]["name"]
+                    payload = json.loads((runs_root / first / "raw_decisions.json").read_text(encoding="utf-8-sig"))
+                    payload["run_name"] = first
+                else:
+                    rub = load_rubric(rubric_path, None)
+                    payload = {"run_name": "", "source_dir": "", "default_preset": "promo_hype", "rubric": rub, "items": []}
+                data_js = json.dumps(payload, ensure_ascii=False).replace("</script>", "<\\/script>")
+                html = DEFAULT_REVIEW_HTML_TEMPLATE.replace("__EMBEDDED_DATA__", data_js).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if path == "/api/runs":
+                self._send_json(_list_runs(runs_root))
+                return
+
+            if path == "/api/run":
+                name = (qs.get("name") or [""])[0]
+                if not name or "/" in name or "\\" in name or ".." in name:
+                    self._send_json({"ok": False, "error": "Invalid run name"}, 400)
+                    return
+                raw_p = runs_root / name / "raw_decisions.json"
+                if not raw_p.exists():
+                    self._send_json({"ok": False, "error": "Run not found"}, 404)
+                    return
+                payload = json.loads(raw_p.read_text(encoding="utf-8-sig"))
+                payload["run_name"] = name
+                self._send_json(payload)
+                return
+
+            if path == "/api/jobs":
+                with jobs_lock:
+                    self._send_json(list(jobs))
+                return
+
+            if path.startswith("/thumbs/"):
+                parts = [urllib.parse.unquote(p) for p in path.split("/")[2:]]
+                if len(parts) != 2 or any(".." in x or "/" in x or "\\" in x for x in parts):
+                    self.send_error(400)
+                    return
+                self._stream_file(runs_root / parts[0] / "thumbs" / parts[1], "image/jpeg")
+                return
+
+            if path == "/api/video":
+                run_name = (qs.get("run") or [""])[0]
+                clip_id = (qs.get("clip_id") or [""])[0]
+                mode = (qs.get("mode") or ["orig"])[0]
+                if not run_name or "/" in run_name or ".." in run_name:
+                    self.send_error(400)
+                    return
+                run_dir = runs_root / run_name
+                raw_p = run_dir / "raw_decisions.json"
+                if not raw_p.exists():
+                    self.send_error(404)
+                    return
+                items = json.loads(raw_p.read_text(encoding="utf-8-sig")).get("items") or []
+                target = next((it for it in items if it.get("clip_id") == clip_id), None)
+                if not target:
+                    self.send_error(404, "Clip not found")
+                    return
+                if mode == "proxy":
+                    vp = _find_proxy_for_item(target, run_dir) or Path(target["abs_path"])
+                else:
+                    vp = Path(target["abs_path"])
+                self._stream_file(vp, "video/mp4")
+                return
+
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+
+            if path == "/api/pick-folder":
+                if not IS_MAC:
+                    self._send_json({"ok": False, "error": "仅 macOS 支持弹窗选文件夹，请直接粘贴路径"})
+                    return
+                try:
+                    out = subprocess.check_output(
+                        ["osascript", "-e", 'POSIX path of (choose folder with prompt "选择要审核的视频素材目录")'],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=120,
+                    ).strip().rstrip("/")
+                    self._send_json({"ok": True, "path": out})
+                except Exception:
+                    self._send_json({"ok": False, "error": "已取消选择文件夹"})
+                return
+
+            if path == "/api/scan":
+                dir_str = str(body.get("dir") or "").strip()
+                folder = Path(dir_str).expanduser().resolve()
+                if not dir_str or not folder.exists() or not folder.is_dir():
+                    self._send_json({"ok": False, "error": f"目录不存在：{dir_str}"}, 400)
+                    return
+                run_name = re.sub(r"[/\\:*?\"<>|]", "_", str(body.get("run_name") or "").strip() or folder.name)
+                preset = str(body.get("preset") or "promo_hype")
+                workers = max(1, min(12, int(body.get("workers") or 6)))
+                job = {
+                    "id": hashlib.sha1(f"{run_name}-{time.time()}".encode()).hexdigest()[:8],
+                    "run_name": run_name,
+                    "dir": str(folder),
+                    "preset": preset,
+                    "status": "running",
+                    "done": 0,
+                    "total": 0,
+                    "failed": 0,
+                    "last_file": "",
+                    "error": "",
+                }
+                with jobs_lock:
+                    jobs.insert(0, job)
+                t = threading.Thread(target=_run_bg_scan, args=(job, folder, run_name, preset, workers), daemon=True)
+                t.start()
+                self._send_json({"ok": True, "job_id": job["id"], "run_name": run_name})
+                return
+
+            self.send_error(404)
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    runs_root = Path(args.runs_root).expanduser().resolve()
+    rubric_p = Path(args.rubric).expanduser().resolve() if args.rubric else None
+    server = create_webui_server(runs_root, host=args.host, port=args.port, rubric_path=rubric_p)
+    url = f"http://{args.host}:{args.port}"
+    print(f"jianying-auto 通用选片控制台已启动：{url}", flush=True)
+    print(f"项目存储根目录：{runs_root}", flush=True)
+    if args.open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止服务。")
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Standalone Universal Video Footage Screener (Gemini Decision 1).")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2531,6 +3198,18 @@ def build_parser() -> argparse.ArgumentParser:
     pd = sub.add_parser("dump-rubric", help="Print or save the built-in default rubric.json for editing.")
     pd.add_argument("-o", "--output", help="Optional output file path.")
     pd.set_defaults(func=cmd_dump_rubric)
+
+    pv = sub.add_parser("serve", help="Start fixed local WebUI server with project switcher & in-browser video preview.")
+    pv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    pv.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    pv.add_argument(
+        "--runs-root",
+        default=str(Path.home() / ".gemini" / "antigravity" / "scratch" / "decision_runs"),
+        help="Root directory holding screened project folders.",
+    )
+    pv.add_argument("--rubric", help="Optional custom rubric.json path.")
+    pv.add_argument("--open", dest="open_browser", action="store_true", help="Open browser automatically on start.")
+    pv.set_defaults(func=cmd_serve)
 
     return p
 
