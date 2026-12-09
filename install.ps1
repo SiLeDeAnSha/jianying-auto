@@ -1,6 +1,14 @@
 #Requires -Version 5.1
+param(
+    [switch]$Lite,
+    [ValidateSet("auto", "lite", "standard", "performance")]
+    [string]$Profile = "auto"
+)
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $ErrorActionPreference = 'Continue'
+
+if ($Lite) { $Profile = "lite" }
+$IsLite = ($Profile -eq "lite")
 
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SkillName = "jianying-auto"
@@ -12,14 +20,15 @@ $LockFile = Join-Path $RepoDir "requirements.lock.txt"
 
 Write-Host "==> [1/4] Setting up Python virtual environment (.venv)..."
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+$ExtraPkgs = if ($IsLite) { @() } else { @("uiautomation") }
 if ($uvCmd) {
     if (-not (Test-Path $VenvPy)) {
         & uv venv --python 3.12 $VenvDir
     }
     if (Test-Path $LockFile) {
-        & uv pip install --python $VenvPy -r $LockFile uiautomation
+        & uv pip install --python $VenvPy -r $LockFile @ExtraPkgs
     } else {
-        & uv pip install --python $VenvPy $PyjdPin uiautomation
+        & uv pip install --python $VenvPy $PyjdPin @ExtraPkgs
     }
 } else {
     $pyCmd = Get-Command python -ErrorAction SilentlyContinue
@@ -32,9 +41,9 @@ if ($uvCmd) {
         & $pyCmd.Source -m venv $VenvDir
     }
     if (Test-Path $LockFile) {
-        & $VenvPy -m pip install -r $LockFile uiautomation
+        & $VenvPy -m pip install -r $LockFile @ExtraPkgs
     } else {
-        & $VenvPy -m pip install $PyjdPin uiautomation
+        & $VenvPy -m pip install $PyjdPin @ExtraPkgs
     }
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -42,10 +51,15 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "==> [2/4] Checking ffmpeg & cua-driver..."
 $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
 if ($ff) { Write-Host "  ffmpeg: $($ff.Source)" } else { Write-Host "  WARN: ffmpeg not found (install via: winget install Gyan.FFmpeg)" }
-$cua = Get-Command cua-driver -ErrorAction SilentlyContinue
-if ($cua) { Write-Host "  cua-driver: $($cua.Source)" } else { Write-Host "  WARN: cua-driver not found (install via: irm https://cua.ai/driver/install.ps1 | iex)" }
+if ($IsLite) {
+    Write-Host "  cua-driver: skipped (-Lite offline-only profile)"
+} else {
+    $cua = Get-Command cua-driver -ErrorAction SilentlyContinue
+    if ($cua) { Write-Host "  cua-driver: $($cua.Source)" } else { Write-Host "  WARN: cua-driver not found (install via: irm https://cua.ai/driver/install.ps1 | iex)" }
+}
 
-Write-Host "==> [3/4] Running environment verification..."
+Write-Host "==> [3/4] Running environment verification & hardware profile wizard ($Profile)..."
+& $VenvPy (Join-Path $RepoDir "scripts\check_env.py") --init-wizard --set-profile $Profile
 & $VenvPy (Join-Path $RepoDir "scripts\check_env.py")
 
 Write-Host "==> [4/4] Linking Agent Skill to detected AI clients..."

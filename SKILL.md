@@ -39,6 +39,11 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 
 ## Workflow
 
+### 0. First-run hardware wizard (once per machine)
+- On a new machine (or whenever `~/.jianying-auto/profile.json` does not exist yet), run `scripts/check_env.py --probe-hardware --json` BEFORE heavy screening, FFmpeg batching, or UI automation.
+- If `profile_initialized` is `false`, review the detected hardware (`CPU`, `RAM`, `GPU`, `FFmpeg hwaccels`, `cua-driver`) and `recommended_profile` (`lite` / `standard` / `performance`), briefly present the hardware summary + recommended tier to the user (or confirm if borderline), and persist it via `scripts/check_env.py --init-wizard --set-profile <tier>`.
+- If the active profile is **`lite`** (low-spec machine), read [references/low-spec.md](references/low-spec.md) and operate in low-spec mode: `decision_screener.py` auto-uses `--low-spec` (`1` worker, low-priority FFmpeg, `360p@0.5fps`, Windows hwaccel probe), use static `review.html` instead of daemon `serve`, default drafts to `1080p@30fps`, stay offline-only (skip `jianying_ui.py` / `cua-driver`), and offer `pack-draft` / JianYing cloud draft handoff if local export struggles.
+
 ### 1. Probe & analyze
 - **Default first pass — Waste-clip QC, then rank by video type**: whenever given a raw footage folder (> 3 clips, unless the user explicitly skips screening), run `scripts/decision_screener.py screen --dir "<raw_dir>" --preset qc_cleanup --out-dir "<out_dir>" --emit-catalog-updates "<out_dir>/updates.json"` FIRST to filter out `D`-tier and hard-vetoed waste clips before generating contact sheets or spending multimodal vision tokens. Then run `scripts/decision_screener.py recompute --raw "<out_dir>/raw_decisions.json" --preset <preset>` at zero API cost using the target video type (`promo_hype`, `event_recap`, `talking_head`, `broll_clean`, or `qc_cleanup`), and pass only `S`/`A` (and needed top `B`) clips downstream; see [references/decision-screening.md](references/decision-screening.md).
 - Run `scripts/media_tools.py` instead of writing ad-hoc FFmpeg scripts: `probe` for metadata, `contact-sheet` for visual culling, `speech-pauses` for talking-head cut points, `detect-beats` + `duck-bgm` for beat-synced BGM, `audit-color` for multi-camera exposure/saturation offsets, and `dissect-ref` when replicating an exemplar reference video's pacing.
@@ -73,6 +78,7 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 ## Branch references
 
 Read the matching reference only when the task enters that branch:
+- **First-run hardware wizard & low-spec (`lite`) mode (`check_env.py`, `--low-spec`, offline-only drafts)**: [references/low-spec.md](references/low-spec.md).
 - **Gemini Decision 1 waste-clip QC, video-type presets, cross-machine API setup & local WebUI (`decision_screener.py`)**: [references/decision-screening.md](references/decision-screening.md).
 - **Declarative `plan.json` schema, subtitle rules & leader protocol redline (`build_from_plan.py`)**: [references/plan-schema.md](references/plan-schema.md).
 - **Cover title archetypes, Douyin safe-zone guidelines & team hit examples**: [references/title-examples.md](references/title-examples.md).

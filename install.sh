@@ -3,6 +3,16 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_NAME="jianying-auto"
+PROFILE_CHOICE="auto"
+
+for arg in "$@"; do
+  case "$arg" in
+    --lite) PROFILE_CHOICE="lite" ;;
+    --standard) PROFILE_CHOICE="standard" ;;
+    --performance) PROFILE_CHOICE="performance" ;;
+    --auto) PROFILE_CHOICE="auto" ;;
+  esac
+done
 
 PYJD_PIN="git+https://github.com/GuanYixuan/pyJianYingDraft.git@1e228479dda361e312e85f6037002346cf6dca9a"
 LOCK_FILE="$REPO_DIR/requirements.lock.txt"
@@ -31,9 +41,14 @@ fi
 
 echo "==> [2/4] Checking ffmpeg & cua-driver..."
 command -v ffmpeg >/dev/null 2>&1 && echo "  ffmpeg: $(command -v ffmpeg)" || echo "  WARN: ffmpeg not found (install via: brew install ffmpeg)"
-command -v cua-driver >/dev/null 2>&1 && echo "  cua-driver: $(command -v cua-driver)" || echo "  WARN: cua-driver not found (install via: curl -fsSL https://cua.ai/driver/install.sh | bash)"
+if [ "$PROFILE_CHOICE" = "lite" ]; then
+  echo "  cua-driver: skipped (--lite offline-only profile)"
+else
+  command -v cua-driver >/dev/null 2>&1 && echo "  cua-driver: $(command -v cua-driver)" || echo "  WARN: cua-driver not found (install via: curl -fsSL https://cua.ai/driver/install.sh | bash)"
+fi
 
-echo "==> [3/4] Running environment verification..."
+echo "==> [3/4] Running environment verification & hardware profile wizard ($PROFILE_CHOICE)..."
+"$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/check_env.py" --init-wizard --set-profile "$PROFILE_CHOICE"
 "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/check_env.py"
 
 echo "==> [4/4] Linking Agent Skill to detected AI clients..."

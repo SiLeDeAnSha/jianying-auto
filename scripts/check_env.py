@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from datetime import datetime
 import importlib.metadata
 import json
@@ -23,6 +24,273 @@ import sys
 from typing import Any
 
 IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+PROFILE_TIERS: dict[str, dict[str, Any]] = {
+    "lite": {
+        "label": "低配省电档 (Lite)",
+        "screener_workers": 1,
+        "screener_ffmpeg_concurrency": 1,
+        "screener_ffmpeg_threads": 2,
+        "screener_fps": 0.5,
+        "screener_max_height": 360,
+        "screener_low_priority": True,
+        "screener_sample_long_clip_sec": 90,
+        "draft_default_res": "1080p",
+        "draft_default_fps": 30,
+        "allow_ui_automation": False,
+        "prefer_static_review_html": True,
+        "suggest_pack_draft_for_export": True,
+    },
+    "standard": {
+        "label": "均衡标准档 (Standard)",
+        "screener_workers": 3,
+        "screener_ffmpeg_concurrency": 2,
+        "screener_ffmpeg_threads": 4,
+        "screener_fps": 1.0,
+        "screener_max_height": 480,
+        "screener_low_priority": False,
+        "screener_sample_long_clip_sec": 0,
+        "draft_default_res": "1080p",
+        "draft_default_fps": 30,
+        "allow_ui_automation": True,
+        "prefer_static_review_html": False,
+        "suggest_pack_draft_for_export": False,
+    },
+    "performance": {
+        "label": "满血高配档 (Performance)",
+        "screener_workers": 6,
+        "screener_ffmpeg_concurrency": 2,
+        "screener_ffmpeg_threads": 0,
+        "screener_fps": 2.0,
+        "screener_max_height": 480,
+        "screener_low_priority": False,
+        "screener_sample_long_clip_sec": 0,
+        "draft_default_res": "source",
+        "draft_default_fps": 0,
+        "allow_ui_automation": True,
+        "prefer_static_review_html": False,
+        "suggest_pack_draft_for_export": False,
+    },
+}
+
+
+def _profile_path(explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser()
+    env_p = os.environ.get("JIANYING_AUTO_PROFILE_PATH")
+    if env_p:
+        return Path(env_p).expanduser()
+    return Path.home() / ".jianying-auto/profile.json"
+
+
+def _detect_ram_gb() -> float | None:
+    try:
+        if IS_MAC:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            return round(int(out) / (1024 ** 3), 1)
+        if IS_WIN:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return round(st.ullTotalPhys / (1024 ** 3), 1)
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return round(kb / (1024 ** 2), 1)
+    except Exception:
+        pass
+    return None
+
+
+def _detect_gpus() -> tuple[list[str], bool]:
+    names: list[str] = []
+    try:
+        if IS_MAC:
+            out = subprocess.check_output(
+                ["system_profiler", "SPDisplaysDataType"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+            )
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("Chipset Model:"):
+                    nm = s.split(":", 1)[1].strip()
+                    if nm:
+                        names.append(nm)
+        elif IS_WIN:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join \"`n\"",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            if proc.returncode == 0:
+                names = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    except Exception:
+        pass
+
+    discrete_tokens = ("rtx", "gtx", "geforce", "quadro", "radeon rx", "radeon pro", "arc a", "arc b", "nvidia", "titan")
+    integrated_tokens = ("uhd", "intel hd", "iris", "microsoft basic", "virtual", "parsec", "vmware")
+    has_discrete = False
+    for nm in names:
+        low = nm.lower()
+        if any(tok in low for tok in discrete_tokens) and not any(tok in low for tok in integrated_tokens):
+            has_discrete = True
+            break
+    return names, has_discrete
+
+
+def _detect_ffmpeg_hwaccels() -> list[str]:
+    ff = shutil.which("ffmpeg")
+    if not ff and IS_MAC:
+        for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg"):
+            if Path(cand).exists():
+                ff = cand
+                break
+    if not ff:
+        return []
+    try:
+        proc = subprocess.run([ff, "-hide_banner", "-hwaccels"], capture_output=True, text=True, timeout=4)
+        if proc.returncode != 0:
+            return []
+        accels: list[str] = []
+        started = False
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.lower().startswith("hardware acceleration"):
+                started = True
+                continue
+            if started:
+                accels.append(s)
+        return accels
+    except Exception:
+        return []
+
+
+def probe_hardware(draft_dir: Path | None = None) -> dict[str, Any]:
+    cores = os.cpu_count() or 2
+    ram_gb = _detect_ram_gb()
+    arch = platform.machine()
+    apple_silicon = bool(IS_MAC and arch.lower() in ("arm64", "aarch64"))
+    gpu_names, has_discrete_gpu = _detect_gpus()
+    hwaccels = _detect_ffmpeg_hwaccels()
+    probe_root = draft_dir if (draft_dir and draft_dir.exists()) else Path.home()
+    try:
+        disk_free_gb = round(shutil.disk_usage(probe_root).free / (1024 ** 3), 1)
+    except Exception:
+        disk_free_gb = None
+    cua_bin = shutil.which("cua-driver") or shutil.which("cua-driver.exe")
+    return {
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "arch": arch,
+        "cpu_cores_logical": cores,
+        "ram_gb": ram_gb,
+        "apple_silicon": apple_silicon,
+        "gpu_names": gpu_names,
+        "has_discrete_gpu": has_discrete_gpu,
+        "ffmpeg_hwaccels": hwaccels,
+        "disk_free_gb": disk_free_gb,
+        "cua_driver_installed": bool(cua_bin),
+    }
+
+
+def recommend_profile(hw: dict[str, Any]) -> tuple[str, list[str]]:
+    cores = int(hw.get("cpu_cores_logical") or 2)
+    ram = hw.get("ram_gb")
+    apple_silicon = bool(hw.get("apple_silicon"))
+    discrete = bool(hw.get("has_discrete_gpu"))
+    hwaccels = [str(x).lower() for x in (hw.get("ffmpeg_hwaccels") or [])]
+    has_vt = apple_silicon and ("videotoolbox" in hwaccels or not hwaccels)
+    reasons: list[str] = []
+
+    if ram is not None and ram <= 10.0 and not has_vt:
+        reasons.append(f"RAM {ram} GB (<= 10 GB, no Apple Silicon Media Engine)")
+    if cores <= 4:
+        reasons.append(f"CPU logical cores = {cores} (<= 4)")
+    if not apple_silicon and not discrete and (ram is None or ram <= 16.0):
+        reasons.append("No discrete GPU or Apple Silicon detected with <= 16 GB RAM")
+    if reasons:
+        return "lite", reasons
+
+    if (ram is not None and ram >= 24.0) and cores >= 8 and (apple_silicon or discrete):
+        accel_label = "Apple Silicon unified GPU" if apple_silicon else "Discrete GPU"
+        return "performance", [f"RAM {ram} GB (>= 24 GB)", f"CPU {cores} cores (>= 8)", accel_label]
+
+    std_reasons = [f"CPU {cores} cores"]
+    if ram is not None:
+        std_reasons.append(f"RAM {ram} GB")
+    if has_vt:
+        std_reasons.append("Apple Silicon + VideoToolbox hardware engine")
+    elif discrete:
+        std_reasons.append("Discrete GPU")
+    else:
+        std_reasons.append("Integrated GPU")
+    return "standard", std_reasons
+
+
+def load_saved_profile(profile_path: Path | None = None) -> dict[str, Any] | None:
+    p = profile_path or _profile_path()
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("profile") in PROFILE_TIERS:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_machine_profile(
+    tier: str,
+    hw: dict[str, Any],
+    recommended_tier: str,
+    reasons: list[str],
+    *,
+    auto_selected: bool = True,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    if tier not in PROFILE_TIERS:
+        raise ValueError(f"Unknown profile tier {tier!r}; choose from {sorted(PROFILE_TIERS.keys())}")
+    p = profile_path or _profile_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "version": 1,
+        "profile": tier,
+        "recommended_profile": recommended_tier,
+        "auto_selected": bool(auto_selected),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "hardware": hw,
+        "settings": dict(PROFILE_TIERS[tier]),
+        "reasons": reasons,
+    }
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
 
 # Subdirectories inside a JianYing draft folder that may contain regenerable cache;
 # ASSET_SENSITIVE_SUBDIRS can ALSO hold draft-referenced audio/stickers/resources and
@@ -426,6 +694,10 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="Environment, UI smoke & draft disk-audit CLI for jianying-auto.")
     parser.add_argument("--root", default=str(_default_draft_dir()), help="Override JianYing draft root directory.")
+    parser.add_argument("--profile-path", help="Override machine profile JSON path (default: ~/.jianying-auto/profile.json).")
+    parser.add_argument("--probe-hardware", action="store_true", help="Inspect CPU/RAM/GPU/FFmpeg hwaccels and recommend a performance tier (read-only).")
+    parser.add_argument("--init-wizard", action="store_true", help="Run first-run hardware wizard and save performance profile to ~/.jianying-auto/profile.json.")
+    parser.add_argument("--set-profile", choices=["auto", "lite", "standard", "performance"], help="Non-interactive profile choice for --init-wizard.")
     parser.add_argument("--ui-smoke", action="store_true", help="Run read-only anchor smoke check against live JianYing Editor (no clicks).")
     parser.add_argument("--disk-audit", action="store_true", help="Audit draft folder & regenerable cache disk usage.")
     parser.add_argument("--prune-cache", metavar="TARGET", help="Dry-run (or delete with --confirm) regenerable cache subdirs for 'all' or draft substring.")
@@ -434,6 +706,77 @@ def main() -> int:
     args = parser.parse_args()
 
     draft_dir = Path(args.root).expanduser()
+    prof_path = _profile_path(args.profile_path)
+
+    if args.probe_hardware or args.init_wizard:
+        hw = probe_hardware(draft_dir)
+        rec_tier, reasons = recommend_profile(hw)
+        saved = load_saved_profile(prof_path)
+        env_override = os.environ.get("JIANYING_AUTO_PROFILE", "").strip().lower()
+        if args.init_wizard:
+            if args.set_profile:
+                chosen = rec_tier if args.set_profile == "auto" else args.set_profile
+                auto_sel = args.set_profile == "auto"
+            elif sys.stdin.isatty() and not args.json:
+                print("=== jianying-auto 首次运行硬件向导 ===")
+                print(f"  系统: {hw['os']} ({hw['arch']}) | CPU: {hw['cpu_cores_logical']} 核 | 内存: {hw['ram_gb']} GB")
+                print(f"  显卡: {', '.join(hw['gpu_names']) or '未检出'} | 独显: {hw['has_discrete_gpu']} | Apple Silicon: {hw['apple_silicon']}")
+                print(f"  FFmpeg 硬解: {', '.join(hw['ffmpeg_hwaccels']) or '无'}")
+                print(f"  推荐档位: {rec_tier} ({PROFILE_TIERS[rec_tier]['label']}) — {'; '.join(reasons)}")
+                raw_choice = input("选择档位 [直接回车采纳推荐 / 1=lite低配 / 2=standard均衡 / 3=performance高配]: ").strip().lower()
+                choice_map = {"": rec_tier, "1": "lite", "2": "standard", "3": "performance", "lite": "lite", "standard": "standard", "performance": "performance"}
+                chosen = choice_map.get(raw_choice, rec_tier)
+                auto_sel = raw_choice == ""
+            else:
+                chosen = rec_tier
+                auto_sel = True
+            saved = save_machine_profile(
+                chosen,
+                hw,
+                rec_tier,
+                reasons,
+                auto_selected=auto_sel,
+                profile_path=prof_path,
+            )
+            payload: dict[str, Any] = {
+                "ok": True,
+                "profile_initialized": True,
+                "profile_path": str(prof_path),
+                "active_profile": env_override if env_override in PROFILE_TIERS else saved["profile"],
+                "env_override": env_override or None,
+                "recommended_profile": rec_tier,
+                "reasons": reasons,
+                "hardware": hw,
+                "settings": saved["settings"],
+                "saved_profile": saved,
+            }
+        else:
+            active_tier = (
+                env_override
+                if env_override in PROFILE_TIERS
+                else (saved["profile"] if saved else rec_tier)
+            )
+            payload = {
+                "ok": True,
+                "profile_initialized": bool(saved is not None or env_override in PROFILE_TIERS),
+                "profile_path": str(prof_path),
+                "active_profile": active_tier,
+                "env_override": env_override or None,
+                "recommended_profile": rec_tier,
+                "reasons": reasons,
+                "hardware": hw,
+                "settings": dict(PROFILE_TIERS[active_tier]),
+                "saved_profile": saved,
+            }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            st_lbl = "已初始化" if payload["profile_initialized"] else "未初始化（建议运行 --init-wizard）"
+            print(f"Hardware Profile [{st_lbl}]: active={payload['active_profile']} ({PROFILE_TIERS[payload['active_profile']]['label']}), recommended={rec_tier}")
+            print(f"  CPU={hw['cpu_cores_logical']}c | RAM={hw['ram_gb']}GB | GPU={', '.join(hw['gpu_names']) or '-'} | hwaccels={', '.join(hw['ffmpeg_hwaccels']) or 'none'}")
+            print(f"  Reasons: {'; '.join(reasons)}")
+            print(f"  Profile file: {prof_path}")
+        return 0
 
     if args.ui_smoke or args.disk_audit or args.prune_cache:
         out: dict[str, Any] = {"ok": True}
@@ -489,6 +832,10 @@ def main() -> int:
     except Exception:
         pyjd_ver = "unknown"
 
+    saved_prof = load_saved_profile(prof_path)
+    env_prof = os.environ.get("JIANYING_AUTO_PROFILE", "").strip().lower()
+    active_prof = env_prof if env_prof in PROFILE_TIERS else (saved_prof["profile"] if saved_prof else None)
+
     info: dict[str, Any] = {
         "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "loaded_script": str(script_path),
@@ -503,6 +850,9 @@ def main() -> int:
         "jianying_app": _find_jianying_app(),
         "draft_dir_exists": draft_dir.is_dir(),
         "draft_dir": str(draft_dir),
+        "profile_initialized": bool(active_prof is not None),
+        "profile": active_prof or "uninitialized",
+        "profile_path": str(prof_path),
     }
     if draft_dir.is_dir():
         folder = draft.DraftFolder(str(draft_dir))
@@ -528,6 +878,7 @@ def main() -> int:
         except ImportError:
             print("uiautomation: not installed (optional; install via pip install uiautomation)")
     print(f"JianYing app: {info['jianying_app'] or 'NOT FOUND'}")
+    print(f"Machine profile: {info['profile']} (initialized={info['profile_initialized']}, path={info['profile_path']})")
     print(f"Draft dir exists: {info['draft_dir_exists']} -> {info['draft_dir']}")
     if "drafts" in info:
         print(f"Detected drafts ({len(info['drafts'])}): {info['drafts']}")

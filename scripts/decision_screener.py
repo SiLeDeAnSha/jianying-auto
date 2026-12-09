@@ -45,6 +45,71 @@ FILES_BASE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mts", ".m2ts", ".webm"}
 TIER_TO_QUALITY = {"S": 5, "A": 4, "B": 3, "C": 2, "D": 1}
 _FFMPEG_SEM = threading.Semaphore(2)
+_HWACCELS_CACHE: list[str] | None = None
+_HWACCELS_LOCK = threading.Lock()
+
+
+def _load_machine_profile_tier(explicit_profile: str = "auto") -> str:
+    if explicit_profile and explicit_profile != "auto":
+        return explicit_profile
+    env_p = os.environ.get("JIANYING_AUTO_PROFILE", "").strip().lower()
+    if env_p in ("lite", "standard", "performance"):
+        return env_p
+    prof_path = Path(
+        os.environ.get("JIANYING_AUTO_PROFILE_PATH") or (Path.home() / ".jianying-auto/profile.json")
+    ).expanduser()
+    if prof_path.is_file():
+        try:
+            data = json.loads(prof_path.read_text(encoding="utf-8"))
+            tier = str(data.get("profile") or "").strip().lower()
+            if tier in ("lite", "standard", "performance"):
+                return tier
+        except Exception:
+            pass
+    return "standard"
+
+
+def _detect_win_hwaccels(ffmpeg_bin: str) -> list[str]:
+    global _HWACCELS_CACHE
+    with _HWACCELS_LOCK:
+        if _HWACCELS_CACHE is not None:
+            return _HWACCELS_CACHE
+        found: list[str] = []
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-hwaccels"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if proc.returncode == 0:
+                started = False
+                for line in proc.stdout.splitlines():
+                    s = line.strip().lower()
+                    if not s:
+                        continue
+                    if s.startswith("hardware acceleration"):
+                        started = True
+                        continue
+                    if started:
+                        found.append(s)
+        except Exception:
+            pass
+        _HWACCELS_CACHE = found
+        return found
+
+
+def _ffmpeg_subprocess_kwargs(low_priority: bool) -> dict[str, Any]:
+    if not low_priority:
+        return {}
+    if IS_WIN:
+        return {"creationflags": 0x00004000}  # BELOW_NORMAL_PRIORITY_CLASS
+    def _lower_nice() -> None:
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+    return {"preexec_fn": _lower_nice}
 
 DEFAULT_RUBRIC_JSON = r"""{
   "schema_version": "1.1.0",
@@ -1828,14 +1893,18 @@ def build_proxy_and_thumb(
     start_sec: float | None = None,
     seg_dur: float | None = None,
     max_height: int = 480,
-    fps: int = 2,
+    fps: float = 2.0,
+    low_spec: bool = False,
+    ffmpeg_threads: int = 0,
+    ffmpeg_sem: threading.Semaphore | None = None,
 ) -> tuple[Path, Path, float]:
     cache_dir.mkdir(parents=True, exist_ok=True)
     thumb_dir.mkdir(parents=True, exist_ok=True)
     stat = src.stat()
     seg_tag = f"{start_sec or 0:.1f}-{seg_dur or 0:.1f}"
+    mode_tag = "lite" if low_spec else "std"
     key = hashlib.sha1(
-        f"{src.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{seg_tag}|{max_height}|{fps}".encode()
+        f"{src.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{seg_tag}|{max_height}|{fps}|{mode_tag}".encode()
     ).hexdigest()[:16]
     proxy_path = cache_dir / f"{src.stem}_{key}.mp4"
     thumb_name = f"{hashlib.sha1(clip_id.encode()).hexdigest()[:12]}_{src.stem}.jpg"
@@ -1852,7 +1921,10 @@ def build_proxy_and_thumb(
             base_cmd += ["-t", f"{seg_dur:.2f}"]
 
         tmp_proxy = proxy_path.with_suffix(".tmp.mp4")
-        audio_tail = ["-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-movflags", "+faststart", str(tmp_proxy)]
+        thr_args = ["-threads", str(ffmpeg_threads)] if ffmpeg_threads > 0 else []
+        audio_tail = thr_args + ["-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-movflags", "+faststart", str(tmp_proxy)]
+        x264_preset = "ultrafast" if low_spec else "veryfast"
+        x264_crf = "32" if low_spec else "28"
         enc_attempts: list[list[str]] = []
         if IS_MAC:
             hw_base = [ffmpeg_bin, "-y", "-v", "error", "-hwaccel", "videotoolbox"]
@@ -1861,20 +1933,37 @@ def build_proxy_and_thumb(
             hw_base += ["-i", str(src)]
             if seg_dur is not None:
                 hw_base += ["-t", f"{seg_dur:.2f}"]
-            enc_attempts.append(hw_base + ["-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", "550k", "-pix_fmt", "yuv420p"] + audio_tail)
-            enc_attempts.append(base_cmd + ["-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", "550k", "-pix_fmt", "yuv420p"] + audio_tail)
-        enc_attempts.append(base_cmd + ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p"] + audio_tail)
+            vt_bitrate = "380k" if low_spec else "550k"
+            enc_attempts.append(hw_base + ["-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", vt_bitrate, "-pix_fmt", "yuv420p"] + audio_tail)
+            enc_attempts.append(base_cmd + ["-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", vt_bitrate, "-pix_fmt", "yuv420p"] + audio_tail)
+        elif IS_WIN:
+            win_accels = _detect_win_hwaccels(ffmpeg_bin)
+            for accel in ("d3d11va", "dxva2", "qsv", "cuda"):
+                if accel in win_accels:
+                    hw_base = [ffmpeg_bin, "-y", "-v", "error", "-hwaccel", accel]
+                    if start_sec is not None:
+                        hw_base += ["-ss", f"{start_sec:.2f}"]
+                    hw_base += ["-i", str(src)]
+                    if seg_dur is not None:
+                        hw_base += ["-t", f"{seg_dur:.2f}"]
+                    enc_attempts.append(
+                        hw_base + ["-vf", vf, "-c:v", "libx264", "-preset", x264_preset, "-crf", x264_crf, "-pix_fmt", "yuv420p"] + audio_tail
+                    )
+                    break
+        enc_attempts.append(base_cmd + ["-vf", vf, "-c:v", "libx264", "-preset", x264_preset, "-crf", x264_crf, "-pix_fmt", "yuv420p"] + audio_tail)
 
         last_err = ""
         ok = False
-        with _FFMPEG_SEM:
+        sem = ffmpeg_sem or _FFMPEG_SEM
+        sub_kwargs = _ffmpeg_subprocess_kwargs(low_spec)
+        with sem:
             for cmd in enc_attempts:
                 if tmp_proxy.exists():
                     try:
                         tmp_proxy.unlink()
                     except OSError:
                         pass
-                proc = subprocess.run(cmd, capture_output=True, text=True)
+                proc = subprocess.run(cmd, capture_output=True, text=True, **sub_kwargs)
                 if proc.returncode == 0 and tmp_proxy.exists() and tmp_proxy.stat().st_size > 0:
                     os.replace(tmp_proxy, proxy_path)
                     ok = True
@@ -1935,7 +2024,11 @@ def evaluate_task(
     ffmpeg_bin: str,
     ffprobe_bin: str,
     resolution: str = "low",
-    fps: int = 2,
+    fps: float = 2.0,
+    max_height: int = 480,
+    low_spec: bool = False,
+    ffmpeg_threads: int = 0,
+    ffmpeg_sem: threading.Semaphore | None = None,
 ) -> dict[str, Any]:
     src = Path(task["abs_path"])
     proxy_path, thumb_path, proxy_sec = build_proxy_and_thumb(
@@ -1947,8 +2040,11 @@ def evaluate_task(
         ffprobe_bin=ffprobe_bin,
         start_sec=task["start_sec"],
         seg_dur=task["seg_dur"],
-        max_height=480,
+        max_height=max_height,
         fps=fps,
+        low_spec=low_spec,
+        ffmpeg_threads=ffmpeg_threads,
+        ffmpeg_sem=ffmpeg_sem,
     )
     proxy_mb = round(proxy_path.stat().st_size / (1024 * 1024), 2)
     t0 = time.perf_counter()
@@ -2627,13 +2723,24 @@ def cmd_screen(args: argparse.Namespace) -> int:
     ffmpeg_bin = find_binary("ffmpeg")
     ffprobe_bin = find_binary("ffprobe")
 
+    active_profile = "lite" if getattr(args, "low_spec", False) else _load_machine_profile_tier(getattr(args, "profile", "auto"))
+    is_lite = active_profile == "lite"
+    eff_workers = args.workers if args.workers is not None else (1 if is_lite else (6 if active_profile == "performance" else 4))
+    eff_fps = args.fps if args.fps is not None else (0.5 if is_lite else 2.0)
+    eff_max_height = 360 if is_lite else 480
+    eff_ff_threads = args.ffmpeg_threads if getattr(args, "ffmpeg_threads", None) is not None else (2 if is_lite else 0)
+    eff_ff_conc = args.ffmpeg_concurrency if getattr(args, "ffmpeg_concurrency", None) is not None else (1 if is_lite else 2)
+    eff_sem = threading.Semaphore(max(1, eff_ff_conc))
+    eff_seg_over = args.segment_over if args.segment_over is not None else (90.0 if is_lite else 180.0)
+    eff_seg_sec = args.segment_sec if args.segment_sec is not None else (25.0 if is_lite else 45.0)
+
     if args.catalog:
         cat_path = Path(args.catalog).expanduser().resolve()
         catalog = json.loads(cat_path.read_text(encoding="utf-8-sig"))
         clips = list(catalog.get("clips") or [])
         if args.limit and args.limit > 0:
             clips = clips[: args.limit]
-        tasks = expand_catalog_tasks(clips, segment_over=args.segment_over, segment_sec=args.segment_sec)
+        tasks = expand_catalog_tasks(clips, segment_over=eff_seg_over, segment_sec=eff_seg_sec)
         source_label = ", ".join(catalog.get("sources") or [str(cat_path)])
         out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (cat_path.parent / "decision_screen")
     elif args.dir:
@@ -2643,7 +2750,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
             return 2
         limit = None if not args.limit else args.limit
         files = _collect_dir_videos(root, limit, args.sample_balanced, args.files)
-        tasks = _expand_dir_tasks(root, files, ffprobe_bin, args.segment_over, args.segment_sec)
+        tasks = _expand_dir_tasks(root, files, ffprobe_bin, eff_seg_over, eff_seg_sec)
         source_label = str(root)
         out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (Path.cwd() / "decision_screen" / root.name)
     else:
@@ -2676,10 +2783,11 @@ def cmd_screen(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     if to_run:
         print(
-            f"Screening {len(to_run)} clips ({len(api_questions)} dims/clip, cached={len(items)}, workers={args.workers})...",
+            f"Screening {len(to_run)} clips ({len(api_questions)} dims/clip, cached={len(items)}, "
+            f"profile={active_profile}, workers={eff_workers}, fps={eff_fps}, max_h={eff_max_height}, ff_conc={eff_ff_conc})...",
             flush=True,
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, eff_workers)) as pool:
             fmap = {
                 pool.submit(
                     evaluate_task,
@@ -2692,7 +2800,11 @@ def cmd_screen(args: argparse.Namespace) -> int:
                     ffmpeg_bin,
                     ffprobe_bin,
                     args.resolution,
-                    args.fps,
+                    eff_fps,
+                    eff_max_height,
+                    is_lite,
+                    eff_ff_threads,
+                    eff_sem,
                 ): t
                 for t in to_run
             }
@@ -2908,11 +3020,32 @@ def create_webui_server(
                 job["done"] = len(items)
 
             api_questions = build_api_questions(rubric)
+            active_prof = _load_machine_profile_tier("auto")
+            web_lite = active_prof == "lite"
+            web_workers = 1 if web_lite else max(1, workers)
+            web_fps = 0.5 if web_lite else 2.0
+            web_max_h = 360 if web_lite else 480
+            web_threads = 2 if web_lite else 0
+            web_sem = threading.Semaphore(1) if web_lite else _FFMPEG_SEM
             if to_run:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=web_workers) as pool:
                     fmap = {
                         pool.submit(
-                            evaluate_task, t, api_key, api_questions, rubric, cache_dir, thumb_dir, ffmpeg_bin, ffprobe_bin, "low", 2
+                            evaluate_task,
+                            t,
+                            api_key,
+                            api_questions,
+                            rubric,
+                            cache_dir,
+                            thumb_dir,
+                            ffmpeg_bin,
+                            ffprobe_bin,
+                            "low",
+                            web_fps,
+                            web_max_h,
+                            web_lite,
+                            web_threads,
+                            web_sem,
                         ): t
                         for t in to_run
                     }
@@ -3164,11 +3297,15 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--preset", default="promo_hype", help="Weight preset name.")
     ps.add_argument("--limit", type=int, default=0, help="Max clips (0 = all).")
     ps.add_argument("--sample-balanced", action="store_true", help="Interleave across subdirectories.")
-    ps.add_argument("--segment-over", type=float, default=180.0, help="Auto-split clips > N sec (0 = disable).")
-    ps.add_argument("--segment-sec", type=float, default=45.0, help="Segment duration for long clips.")
+    ps.add_argument("--segment-over", type=float, default=None, help="Auto-split clips > N sec (0 = disable; default 90 in lite, 180 otherwise).")
+    ps.add_argument("--segment-sec", type=float, default=None, help="Segment duration for long clips (default 25 in lite, 45 otherwise).")
     ps.add_argument("--resolution", choices=["low", "medium", "high"], default="low")
-    ps.add_argument("--fps", type=int, default=2)
-    ps.add_argument("--workers", type=int, default=4)
+    ps.add_argument("--fps", type=float, default=None, help="Proxy sampling fps (default 0.5 in lite, 2.0 otherwise).")
+    ps.add_argument("--workers", type=int, default=None, help="Parallel worker count (default 1 in lite, 4 in standard, 6 in performance).")
+    ps.add_argument("--profile", choices=["auto", "lite", "standard", "performance"], default="auto", help="Hardware tier override (default: auto from ~/.jianying-auto/profile.json).")
+    ps.add_argument("--low-spec", action="store_true", help="Force low-spec mode (1 worker, 1 FFmpeg at low priority, 2 threads, 360p@0.5fps ultrafast).")
+    ps.add_argument("--ffmpeg-threads", type=int, default=None, help="Optional FFmpeg -threads cap.")
+    ps.add_argument("--ffmpeg-concurrency", type=int, default=None, help="Max concurrent FFmpeg processes (default 1 in lite, 2 otherwise).")
     ps.add_argument("--out-dir", help="Output directory.")
     ps.add_argument("--no-resume", action="store_true")
     ps.add_argument("--no-auto-exclude-d", action="store_true")
