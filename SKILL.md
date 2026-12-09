@@ -1,6 +1,6 @@
 ---
 name: jianying-auto
-description: "剪映专业版（JianYing Pro）macOS / Windows 自动化剪辑：用 pyJianYingDraft 离线编写与校验草稿，或用 jianying_ui.py 操控剪映界面完成原生效果与导出（不用于 Premiere 或纯 FFmpeg 批量转码）。"
+description: "剪映专业版（JianYing Pro）macOS / Windows 自动化剪辑：默认先用 decision_screener.py 做废片质检与按片型选片，再用 pyJianYingDraft 离线编写与校验草稿，或用 jianying_ui.py 操控剪映界面完成原生效果与导出（不用于 Premiere 或纯 FFmpeg 批量转码）。"
 ---
 
 # JianYing Pro Automation (macOS & Windows)
@@ -13,6 +13,7 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 - **App & Draft root**: macOS `/Applications/VideoFusion-macOS.app` (`com.lemon.lvpro`) and `~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft` (override via `JIANYING_APP` / `JIANYING_DRAFT_ROOT`); Windows paths in [references/windows-notes.md](references/windows-notes.md). Keep client skill symlinks pointing to the tracked repository (`install.sh` / `install.ps1`) so loaded scripts never diverge from the working repo.
 - **Media CLI**: `ffmpeg` / `ffprobe` (macOS fallback: `/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg`).
 - **Helper CLIs** (run `<script> --help` for full flags):
+  - `scripts/decision_screener.py`: standalone Gemini Decision 1 footage QC screener, zero-cost video-type preset reranker, calibrator & local WebUI (`screen`, `recompute`, `calibrate`, `dump-rubric`, `serve`).
   - `scripts/media_tools.py`: zero-dependency audiovisual analysis (`probe`, `contact-sheet`, `speech-pauses`, `detect-beats`, `duck-bgm`, `audit-color`, `dissect-ref`, `pick-cover`).
   - `scripts/catalog_tools.py`: semantic footage catalog, narration-to-shot matching & Markdown Footage Gap Report (`init`, `annotate`, `match`).
   - `scripts/subtitle_tools.py`: local-glossary ASR typo proofreader & single-line anti-wrap splitter/shrinker (`process`, `fix`, `single-line`).
@@ -37,6 +38,7 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 ## Workflow
 
 ### 1. Probe & analyze
+- **Default first pass — Waste-clip QC, then rank by video type**: whenever given a raw footage folder (> 3 clips, unless the user explicitly skips screening), run `scripts/decision_screener.py screen --dir "<raw_dir>" --preset qc_cleanup --out-dir "<out_dir>" --emit-catalog-updates "<out_dir>/updates.json"` FIRST to filter out `D`-tier and hard-vetoed waste clips before generating contact sheets or spending multimodal vision tokens. Then run `scripts/decision_screener.py recompute --raw "<out_dir>/raw_decisions.json" --preset <preset>` at zero API cost using the target video type (`promo_hype`, `event_recap`, `talking_head`, `broll_clean`, or `qc_cleanup`), and pass only `S`/`A` (and needed top `B`) clips downstream; see [references/decision-screening.md](references/decision-screening.md).
 - Run `scripts/media_tools.py` instead of writing ad-hoc FFmpeg scripts: `probe` for metadata, `contact-sheet` for visual culling, `speech-pauses` for talking-head cut points, `detect-beats` + `duck-bgm` for beat-synced BGM, `audit-color` for multi-camera exposure/saturation offsets, and `dissect-ref` when replicating an exemplar reference video's pacing.
 - For large footage pools or script-driven B-roll assembly, run `scripts/catalog_tools.py init` → `annotate` → `match --gap-report gaps.md` to match shots semantically and immediately surface any missing footage requirements instead of stuffing unrelated clips.
 - Verify every transition, filter, effect, font, and animation enum via `draft_tools.py search-enum <keyword> --category <cat>`.
@@ -69,6 +71,7 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`) and **
 ## Branch references
 
 Read the matching reference only when the task enters that branch:
+- **Gemini Decision 1 waste-clip QC, video-type presets, cross-machine API setup & local WebUI (`decision_screener.py`)**: [references/decision-screening.md](references/decision-screening.md).
 - **Declarative `plan.json` schema, subtitle rules & leader protocol redline (`build_from_plan.py`)**: [references/plan-schema.md](references/plan-schema.md).
 - **Cover title archetypes, Douyin safe-zone guidelines & team hit examples**: [references/title-examples.md](references/title-examples.md).
 - **UI automation labels, batch CLI examples, shortcuts & Focus-Guard contract**: [references/ui-index.md](references/ui-index.md).
