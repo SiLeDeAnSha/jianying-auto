@@ -121,6 +121,43 @@ class TestDraftRefactor(unittest.TestCase):
         self.assertEqual(original.read_text(encoding="utf8"), opaque)
         self.assertFalse(self.cli("resolve-music", "One", "--material-id", "stale", code=1)["matches"])
 
+    def test_pack_rejects_opaque_or_corrupt_current_info_before_staging(self):
+        original = self.draft / "draft_info.json"
+        self.write(self.draft, "draft_content.json", {"duration": 30_000_000, "materials": {}})
+        content_before = (self.draft / "draft_content.json").read_bytes()
+        fresh_parent = self.user_data / "should-not-be-created"
+        bundle = fresh_parent / "Bundle"
+        existing = self.user_data / "Existing"
+        existing.mkdir()
+        keep = existing / "unchanged.txt"
+        keep.write_text("previous bundle", encoding="utf8")
+        for invalid in ("T3BhcXVlIGVuY3J5cHRlZCBkcmFmdCBwYXlsb2Fk", "{not-json", "[]", ""):
+            with self.subTest(invalid=invalid):
+                original.write_text(invalid, encoding="utf8")
+                result = self.cli("pack-draft", "One", "-o", str(bundle), code=2)
+                self.assertFalse(result["ok"])
+                self.assertIn("may be stale", result["error"])
+                self.assertIn("separate plaintext backup", result["error"])
+                self.assertFalse(fresh_parent.exists())
+                self.cli("pack-draft", "One", "-o", str(existing), "--force", code=2)
+                self.assertEqual(keep.read_text(encoding="utf8"), "previous bundle")
+                self.assertEqual(original.read_text(encoding="utf8"), invalid)
+                self.assertEqual((self.draft / "draft_content.json").read_bytes(), content_before)
+
+    def test_pack_accepts_an_explicitly_selected_plaintext_backup(self):
+        (self.draft / "draft_info.json").write_text("T3BhcXVlIGVuY3J5cHRlZCBkcmFmdCBwYXlsb2Fk", encoding="utf8")
+        backup = self.user_data / "Backup"
+        backup.mkdir()
+        expected = {"duration": 25_000_000, "materials": {}, "tracks": []}
+        self.write(backup, "draft_content.json", expected)
+        output = self.user_data / "Bundle"
+        result = self.cli("pack-draft", str(backup), "-o", str(output))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source_draft"], str(backup.resolve()))
+        for name in ("draft_content.json", "draft_info.json"):
+            self.assertEqual(json.loads((output / name).read_text(encoding="utf8")), expected)
+        self.assertFalse((backup / "draft_info.json").exists())
+
     def test_malformed_json_is_not_certified_as_encrypted_metadata(self):
         (self.draft / "draft_info.json").write_text("{broken-json", encoding="utf8")
         inspect = self.cli("inspect", "--draft", "One", code=1)

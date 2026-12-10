@@ -1987,14 +1987,14 @@ def build_proxy_and_thumb(
 ) -> tuple[Path, Path, float]:
     cache_dir.mkdir(parents=True, exist_ok=True)
     thumb_dir.mkdir(parents=True, exist_ok=True)
-    stat = src.stat()
-    seg_tag = f"{start_sec or 0:.1f}-{seg_dur or 0:.1f}"
+    seg_tag = (start_sec, seg_dur)
     mode_tag = "lite" if low_spec else "std"
-    key = hashlib.sha1(
-        f"{src.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{seg_tag}|{max_height}|{fps}|{mode_tag}".encode()
-    ).hexdigest()[:16]
+    key = hashlib.sha256(json.dumps(
+        (_source_version(src), seg_tag, max_height, fps, mode_tag),
+        ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")).hexdigest()[:24]
     proxy_path = cache_dir / f"{src.stem}_{key}.mp4"
-    thumb_name = f"{hashlib.sha1(clip_id.encode()).hexdigest()[:12]}_{src.stem}.jpg"
+    thumb_name = f"{key}_{src.stem}.jpg"
     thumb_path = thumb_dir / thumb_name
 
     t0 = time.perf_counter()
@@ -2101,6 +2101,64 @@ def build_proxy_and_thumb(
     return proxy_path, thumb_path, round(time.perf_counter() - t0, 2)
 
 
+def _source_version(src: Path) -> tuple:
+    """Identify this exact local file version, including replace-in-place."""
+    real = src.resolve(strict=True)
+    st = real.stat()
+    return str(real), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _resume_tasks(
+    tasks: list[dict[str, Any]], raw_path: Path, rubric: dict[str, Any],
+    api_questions: dict[str, Any], *, resolution: str, fps: float, max_height: int,
+    low_spec: bool, allow_resume: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Share the same cache rule between the CLI and the WebUI, fail closed for old unsigned rows."""
+    existing = {}
+    if allow_resume and raw_path.is_file():
+        try:
+            payload = json.loads(raw_path.read_text(encoding="utf-8-sig"))
+            existing = {row["score_input_signature"]: row for row in payload.get("items", [])
+                        if isinstance(row, dict) and isinstance(row.get("score_input_signature"), str)
+                        and isinstance(row.get("answers"), dict) and row["answers"]}
+        except (OSError, ValueError, AttributeError, TypeError):
+            existing = {}
+    query = {
+        "version": 1, "endpoint": DECISIONS_ENDPOINT, "model": rubric.get("model", "gemini-decision-1"),
+        "questions": api_questions, "question_schema": rubric.get("questions", {}),
+        "resolution": resolution, "proxy_fps": fps, "height": max_height, "lite": low_spec,
+    }
+    pending, cached = [], []
+    versions = {}
+    for task in tasks:
+        key = task["abs_path"]
+        if key not in versions:
+            versions[key] = _source_version(Path(key))
+        source = versions[key]
+        payload = {
+            "source": source, "start": task.get("start_sec"), "end": task.get("end_sec"),
+            "segment_duration": task.get("seg_dur"), "query": query,
+        }
+        signature = hashlib.sha256(json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        candidate = existing.get(signature)
+        if candidate is None:
+            pending.append({**task, "score_input_signature": signature, "_source_version": source})
+            continue
+        cached.append({
+            **candidate,
+            "clip_id": task["clip_id"],
+            "catalog_id": task.get("catalog_id", ""),
+            "file": task["rel_path"],
+            "abs_path": task["abs_path"],
+            "segment_label": task["segment_label"],
+            "tags": task.get("tags") or [],
+            **slowmo_hint(task.get("src_fps"), task.get("timeline_fps", 30)),
+        })
+    return pending, cached
+
+
 def evaluate_task(
     task: dict[str, Any],
     api_key: str,
@@ -2118,6 +2176,9 @@ def evaluate_task(
     ffmpeg_sem: threading.Semaphore | None = None,
 ) -> dict[str, Any]:
     src = Path(task["abs_path"])
+    version = task.get("_source_version")
+    if version is not None and _source_version(src) != version:
+        raise RuntimeError(f"Source changed after scoring was planned; retry: {src.name}")
     proxy_path, thumb_path, proxy_sec = build_proxy_and_thumb(
         src=src,
         cache_dir=cache_dir,
@@ -2133,6 +2194,8 @@ def evaluate_task(
         ffmpeg_threads=ffmpeg_threads,
         ffmpeg_sem=ffmpeg_sem,
     )
+    if version is not None and _source_version(src) != version:
+        raise RuntimeError(f"Source changed while generating the proxy; retry: {src.name}")
     proxy_mb = round(proxy_path.stat().st_size / (1024 * 1024), 2)
     t0 = time.perf_counter()
     uploaded_name: str | None = None
@@ -2179,6 +2242,7 @@ def evaluate_task(
 
     return {
         "clip_id": task["clip_id"],
+        "score_input_signature": task.get("score_input_signature"),
         "catalog_id": task.get("catalog_id", ""),
         "file": task["rel_path"],
         "abs_path": task["abs_path"],
@@ -2915,23 +2979,12 @@ def cmd_screen(args: argparse.Namespace) -> int:
     cache_dir = out_dir / ".proxy_cache"
     thumb_dir = out_dir / "thumbs"
 
-    existing: dict[str, dict[str, Any]] = {}
-    if not args.no_resume and raw_json_path.exists():
-        try:
-            old = json.loads(raw_json_path.read_text(encoding="utf-8-sig"))
-            for it in old.get("items") or []:
-                existing[it["clip_id"]] = it
-        except Exception:
-            pass
-
-    to_run = [t for t in tasks if t["clip_id"] not in existing]
-    items: list[dict[str, Any]] = [
-        {**existing[t["clip_id"]], **slowmo_hint(t.get("src_fps"), t.get("timeline_fps", 30)),
-         "tags": t.get("tags") or existing[t["clip_id"]].get("tags") or []}
-        for t in tasks if t["clip_id"] in existing
-    ]
-    errors: list[dict[str, str]] = []
     api_questions = build_api_questions(rubric)
+    to_run, items = _resume_tasks(
+        tasks, raw_json_path, rubric, api_questions, resolution=args.resolution, fps=eff_fps,
+        max_height=eff_max_height, low_spec=is_lite, allow_resume=not args.no_resume,
+    )
+    errors: list[dict[str, str]] = []
 
     t0 = time.perf_counter()
     if to_run:
@@ -2983,6 +3036,9 @@ def cmd_screen(args: argparse.Namespace) -> int:
                     print(f"[{done}/{len(to_run)}] ERROR {t['clip_id']}: {exc}", file=sys.stderr, flush=True)
 
     wall = round(time.perf_counter() - t0, 2)
+    if errors and not items:
+        print("No new results; previous score artifacts were left unchanged.", file=sys.stderr)
+        return 2
     raw_p, csv_p, html_p = export_artifacts(items, rubric, args.preset, out_dir, source_label)
 
     updates_p = None
@@ -3186,24 +3242,6 @@ def create_webui_server(
             cache_dir = out_dir / ".proxy_cache"
             thumb_dir = out_dir / "thumbs"
 
-            existing: dict[str, dict[str, Any]] = {}
-            if raw_json_path.exists():
-                try:
-                    for it in (json.loads(raw_json_path.read_text(encoding="utf-8-sig")).get("items") or []):
-                        existing[it["clip_id"]] = it
-                except Exception:
-                    pass
-
-            to_run = [t for t in tasks if t["clip_id"] not in existing]
-            items = [
-                {**existing[t["clip_id"]], **slowmo_hint(t.get("src_fps"), t.get("timeline_fps", 30)),
-                 "tags": t.get("tags") or existing[t["clip_id"]].get("tags") or []}
-                for t in tasks if t["clip_id"] in existing
-            ]
-            with jobs_lock:
-                job["total"] = len(tasks)
-                job["done"] = len(items)
-
             api_questions = build_api_questions(rubric)
             active_prof = _load_machine_profile_tier("auto")
             web_lite = active_prof == "lite"
@@ -3212,6 +3250,13 @@ def create_webui_server(
             web_max_h = 360 if web_lite else 480
             web_threads = 2 if web_lite else 0
             web_sem = threading.Semaphore(1) if web_lite else _FFMPEG_SEM
+            to_run, items = _resume_tasks(
+                tasks, raw_json_path, rubric, api_questions, resolution="low", fps=web_fps,
+                max_height=web_max_h, low_spec=web_lite,
+            )
+            with jobs_lock:
+                job["total"] = len(tasks)
+                job["done"] = len(items)
             if to_run:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=web_workers) as pool:
                     fmap = {
@@ -3248,6 +3293,8 @@ def create_webui_server(
                             with jobs_lock:
                                 job["failed"] += 1
                                 job["last_file"] = f"ERROR: {t['clip_id']} ({exc})"
+            if job["failed"] and not items:
+                raise RuntimeError("No new results; previous score artifacts were left unchanged.")
             export_artifacts(items, rubric, preset, out_dir, str(folder))
             updates = build_catalog_updates(items, rubric, preset, auto_exclude_d=True)
             (out_dir / "updates.json").write_text(json.dumps(updates, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -133,7 +133,7 @@ Enforces strict official protocol ordering and verbatim name/title accuracy (tem
 
 ## Single-Shot Hot-Swap (`scripts/plan_tools.py`)
 
-When a reviewer asks to replace one shot without rebuilding the whole plan manually:
+When a reviewer asks to replace one shot without rebuilding the whole plan manually: provide a fresh `-o` path, let the tool verify media fits the placed duration after rate adjustment, and publish the new plan only if an explicitly requested draft build succeeds.
 ```bash
 python scripts/plan_tools.py list-shots --plan plan.json
 python scripts/plan_tools.py suggest-alternatives --plan plan.json --at 10.0 --pool ./footage --contact-sheet alts.png

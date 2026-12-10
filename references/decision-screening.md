@@ -28,7 +28,7 @@ python3 scripts/decision_screener.py screen \
 
 - On Windows PowerShell, use `python scripts\decision_screener.py ...`.
 - Key outputs in `<runs_root>/<project_name>/`:
-  - `raw_decisions.json`: cached 18-dimension atomic scores (reused by `recompute` at zero API cost; supports automatic resume if interrupted).
+  - `raw_decisions.json`: cached 18-dimension atomic scores (reused by `recompute` at zero API cost; automatic resume requires a matching source version, segment range, and scoring inputs; legacy unsigned scores are still usable for offline recompute).
   - `ranking_qc_cleanup.csv`: ranked clips with tier (`S`/`A`/`B`/`C`/`D`) and hard-veto flags.
   - `updates.json`: ready to merge into `catalog_tools.py annotate --catalog catalog.json --updates updates.json`.
   - `review.html` + `thumbs/` + `.proxy_cache/`: offline review sheet and preview cache.

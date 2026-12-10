@@ -249,6 +249,8 @@ class TestPhase1DraftAndExportSafety(unittest.TestCase):
         self.assertTrue(enc_f.exists(), "Resources in encrypted draft must not be blindly deleted")
         self.assertEqual(out_enc["pruned_items"][0]["action"], "skipped_encrypted_draft_refs_unknown")
 
+        # Restore complete visibility for the independent simulated permission error.
+        (enc_d / "draft_info.json").write_text(json.dumps({"materials": {}, "tracks": []}), encoding="utf-8")
         # Simulated unlink failure must be reported honestly (ok=False, freed_mb=0)
         junk2 = res / "locked_junk.tmp"
         junk2.write_bytes(b"L" * (1024 * 1024))
@@ -301,7 +303,7 @@ class TestPhase1DraftAndExportSafety(unittest.TestCase):
         self.assertTrue(sink[-1]["dry_run"])
         self.assertEqual(clicks, [])
 
-        # 3c. Existing output file MUST be preserved when click fails, times out, or resolution mismatches
+        # 3c. Existing output must be refused before clicking Export.
         out_mp4 = self.td / "demo.mp4"
         shutil.copy2(self.vid_ok, out_mp4)
         orig_bytes = out_mp4.read_bytes()
@@ -311,14 +313,14 @@ class TestPhase1DraftAndExportSafety(unittest.TestCase):
             output_dir=None, dry_run=False, keep_open=False, wait=5.0,
             timeout=2.0, close_after=False, quit_after=False,
         )
-        # Case 1: click fails
+        # Case 1: known destination already exists
         with mock.patch.object(ui, "IS_WIN", False), \
              mock.patch.object(ui, "ensure_cua_daemon"), \
              mock.patch.object(ui, "get_main_pid", return_value=1), \
              mock.patch.object(ui, "classify_windows", return_value={"stage": "export_dialog", "export_window": exp_win, "editor_window": None}), \
              mock.patch.object(ui, "cua_call", return_value=exp_state), \
              mock.patch.object(ui, "_select_combobox_popup_option", return_value="1080P"), \
-             mock.patch.object(ui, "click_frame_center", side_effect=ui.UIError("click boom")):
+             mock.patch.object(ui, "click_frame_center", side_effect=ui.UIError("click boom")) as click:
             # patch exp_state to contain inputs
             exp_state_with_inputs = dict(exp_state)
             exp_state_with_inputs["observations"] = [
@@ -327,22 +329,24 @@ class TestPhase1DraftAndExportSafety(unittest.TestCase):
                 {"value": str(out_mp4)},
             ]
             with mock.patch.object(ui, "cua_call", return_value=exp_state_with_inputs):
-                with self.assertRaises(ui.UIError):
+                with self.assertRaisesRegex(ui.UIError, "Refusing to overwrite"):
                     ui.cmd_export(args_fail)
+                click.assert_not_called()
         self.assertTrue(out_mp4.exists())
-        self.assertEqual(out_mp4.read_bytes(), orig_bytes, "Existing MP4 must be restored on click failure")
+        self.assertEqual(out_mp4.read_bytes(), orig_bytes, "Existing MP4 must be left untouched")
 
-        # Case 2: exported file has wrong resolution/fps (720p/25fps vs requested 1080p/30fps) -> fails & restores old MP4
+        # Case 2: new output has the wrong resolution/fps; verification still fails.
+        mismatched_render = self.td / "fresh_mismatch.mp4"
         def fake_click_write_wrong(*_a, **_k):
-            shutil.copy2(self.vid_720, out_mp4)
-            os.utime(out_mp4, None)
+            shutil.copy2(self.vid_720, mismatched_render)
+            os.utime(mismatched_render, None)
 
         state_done = {
             "elements": [{"label": "automationcloseBtn", "frame": {"x": 1, "y": 1, "w": 10, "h": 10}}],
             "observations": [
                 {"label": "ExportSharpnessInput", "frame": {"x": 10, "y": 10, "w": 50, "h": 20}},
                 {"label": "FrameRateInput", "frame": {"x": 10, "y": 40, "w": 50, "h": 20}},
-                {"value": str(out_mp4)},
+                {"value": str(mismatched_render)},
             ],
         }
         call_n = {"i": 0}
@@ -366,7 +370,7 @@ class TestPhase1DraftAndExportSafety(unittest.TestCase):
             with self.assertRaises(ui.UIError) as ctx:
                 ui.cmd_export(args_fail)
             self.assertIn("resolution mismatch", str(ctx.exception).lower())
-        self.assertEqual(out_mp4.read_bytes(), orig_bytes, "Existing MP4 must be restored on resolution mismatch")
+        self.assertEqual(out_mp4.read_bytes(), orig_bytes, "Existing MP4 must be untouched on resolution mismatch")
 
         # 3d. Windows OCR attribution: unrelated new MP4 must NOT be claimed for draft 'my_draft'
         win_dir = self.td / "win_videos"
@@ -469,7 +473,9 @@ class TestPhase2BatchValidateLeadersQC(unittest.TestCase):
             "total_sec": 10.0,
         }
         identity = {"pid": 1, "editor_window_id": 9, "draft_name": "Test",
-                    "total_tc": stuck_prog["total_tc"]}
+                    "total_tc": stuck_prog["total_tc"],
+                    "timeline_fingerprint": ui._timeline_fingerprint(stuck_prog["obs"]),
+                    "timeline_viewport": ui._timeline_viewport(ed_win["bounds"])}
         with mock.patch.object(ui, "_clear_clip_selection"), \
              mock.patch.object(ui, "_detect_editor_draft_identity", return_value=identity), \
              mock.patch.object(ui, "_zoom_timeline_fit", return_value=True), \
@@ -869,22 +875,23 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
                 exact.resolve(),
             )
 
-            # P1-4: Export timeout MUST restore existing MP4 even if a partial/playable file appeared on disk
+            # P1-4: Export timeout MUST leave an unrelated existing MP4 untouched even if a partial/playable file appeared on disk
             ui._clear_focus_pause_lock()
             ui.FOCUS_RESUME_AUTHORIZED = True
             out_mp4 = self.td / "existing_good.mp4"
             shutil.copy2(self.vid_a, out_mp4)
             orig_bytes = out_mp4.read_bytes()
+            timed_render = self.td / "fresh_timeout.mp4"
             exp_win = {"window_id": 77, "title": "导出-demo", "bounds": {"x": 0, "y": 0, "width": 700, "height": 500}}
             exp_state_running = {
                 "elements": [{"label": "ExportOkBtn", "frame": {"x": 600.0, "y": 450.0, "w": 60.0, "h": 28.0}}],
-                "observations": [{"value": str(out_mp4)}],
+                "observations": [{"value": str(timed_render)}],
             }
 
             def write_partial_on_click(*_a, **_k):
                 # Simulate JianYing writing a partial file while export never finishes (no automationcloseBtn)
-                shutil.copy2(self.vid_b, out_mp4)
-                os.utime(out_mp4, None)
+                shutil.copy2(self.vid_b, timed_render)
+                os.utime(timed_render, None)
 
             args_to = argparse.Namespace(
                 draft=None, backend="cua", res=None, fps=None,
@@ -900,7 +907,7 @@ class TestPhase3LocalEditAndDeploy(unittest.TestCase):
                 with self.assertRaises(ui.UIError) as ctx_to:
                     ui.cmd_export(args_to)
                 self.assertIn("timed out", str(ctx_to.exception).lower())
-            self.assertEqual(out_mp4.read_bytes(), orig_bytes, "Timeout with partial file MUST restore old MP4")
+            self.assertEqual(out_mp4.read_bytes(), orig_bytes, "Timeout with partial file must not affect existing MP4")
 
             # P1-2: Batch resume MUST reject Draft_B even when Draft_A & Draft_B share a clip and live draft_name is None
             saved_id = {"draft_name": "Draft_A", "timeline_clips": ["MTLSVideoP:intro.mp4", "MTLSVideoP:a_only.mp4"], "total_tc": "00:00:10:00"}

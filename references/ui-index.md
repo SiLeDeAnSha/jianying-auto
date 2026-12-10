@@ -83,4 +83,6 @@
   - **暂停后恢复约定**：Agent 收到退出码 `2` 时必须立刻停止后续 UI 调用，向用户汇报 `completed`、`remaining` 和 `checkpoint_file`，等待确认后再带 `--resume-focus`（配合 `batch --resume`）恢复。
 - **多轨安全批量多选**：仅当时间轴**不包含任何非视频轨**（`MTLSTextP / MTLSAudioP / MTLSEffectP / MTLSFilterP / MTLSStickerP`）时才启用 `Cmd/Ctrl+A` 全选/反选捷径；多轨草稿自动走视频轨 `Shift+Click` / `Cmd+Click` 并在选后闭环校验右侧视频属性面板仍处于激活状态。
 - **macOS `cua-driver` 裸像素回退避坑（仅用于未收录控件）**：对剪映 Qt 窗口直接传 `window_id` 像素点击存在约 `3%` 坐标漂移，且默认 `background` 投递无法触发 Qt 复选框和 `Cmd+Click` 多选；必须改用 `scope: "desktop"` + **2× Retina 物理像素坐标**（逻辑坐标 `× 2`）+ `delivery_mode: "foreground"`（严格遵守 Focus-Guard）。
+- **导出防覆盖**：为 `--output-dir` 选一个没有同名成片的目录。已有同名文件时应保留旧片并报告冲突，用不同目录或版本名后再导出，不要以“挪走旧文件再试”作为默认恢复。
+- **取帧前后比对时间轴**：`seek` / `preview-frames` 除核对总时长外，还核对可辨认的片段布局。时长没变不代表没有误删；片段变化或快照不足以确认时，停止继续点击。不要对未确认的变化盲目撤销。
 - **换配乐防双轨残留**：通过剪映 UI 替换在线配乐后，务必核对时间轴与 `draft_content.json` 中仅保留 1 条 `MTLSAudioP` 音轨，避免底部折叠轨残留旧曲叠播。

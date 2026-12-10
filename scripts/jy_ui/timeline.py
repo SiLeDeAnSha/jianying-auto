@@ -7,6 +7,7 @@ import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -362,35 +363,112 @@ def _clear_clip_selection(pid: int, ed_win: dict[str, Any]) -> None:
         raise TimelineSafetyError("Could not clear the clip selection; stopped before further timeline actions.")
 
 
+_TIMELINE_CLIP_LABEL = re.compile(r"^MTLS(?:Video|Audio|Text|Effect|Filter|Sticker|Transition|Adjust|Material)P(?::|$)")
+_VIEW_TOLERANCE_PX = 2.0
+_EDITOR_KEYS = ("pid", "editor_window_id", "draft_name")
+
+
+def _timeline_fingerprint(observations: list[dict[str, Any]]) -> tuple[tuple, ...] | None:
+    """Visible clip labels and rects only: ignore selection, AX tokens, and the playhead."""
+    slots: set[tuple] = set()
+    for item in observations:
+        label = str(item.get("label") or "").strip()
+        if not _TIMELINE_CLIP_LABEL.match(label):
+            continue
+        frame = item.get("frame") or {}
+        try:
+            rect = tuple(round(float(frame[key]), 3) for key in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            return None  # AX may transiently publish incomplete or virtualized clip rows.
+        if not all(math.isfinite(n) for n in rect) or min(rect[2:]) <= 0:
+            return None
+        # Do not expose caption content as part of a persisted/loggable clip identity.
+        key = hashlib.sha256(label.encode("utf-8")).hexdigest()
+        slots.add((key, *rect))
+    return tuple(sorted(slots)) or None
+
+
+def _timeline_viewport(bounds: dict[str, Any]) -> tuple[float, ...] | None:
+    try:
+        rect = tuple(float(bounds[key]) for key in ("x", "y", "width", "height"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return rect if all(math.isfinite(v) for v in rect) and min(rect[2:]) > 0 else None
+
+
+def _same_timeline_fingerprint(left: tuple | None, right: tuple | None) -> bool:
+    if not left or not right or len(left) != len(right):
+        return False
+    candidates = list(right)
+    # Multiple instances of the same label are distinct if their locations differ. Match by
+    # geometry rather than accessibility tree order, tolerating small selection/render jitter.
+    for slot in left:
+        match = next((i for i, other in enumerate(candidates) if slot[0] == other[0]
+                      and all(abs(a - b) <= _VIEW_TOLERANCE_PX for a, b in zip(slot[1:], other[1:]))), None)
+        if match is None:
+            return False
+        candidates.pop(match)
+    return True
+
+
+def _same_timeline_viewport(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    a, b = before.get("timeline_viewport"), after.get("timeline_viewport")
+    return bool(a and b and len(a) == len(b) == 4
+                and all(abs(x - y) <= _VIEW_TOLERANCE_PX for x, y in zip(a, b)))
+
+
+def _verify_seek_fingerprint(before: dict[str, Any], after: dict[str, Any]) -> None:
+    if not _same_timeline_viewport(before, after):
+        raise TimelineSafetyError("Timeline viewport could not be verified; stopped without sending Undo.")
+    old, new = before.get("timeline_fingerprint"), after.get("timeline_fingerprint")
+    if not old or not new:
+        raise TimelineSafetyError("Visible timeline coverage was incomplete; stopped without sending Undo.")
+    if not _same_timeline_fingerprint(old, new):
+        raise TimelineSafetyError(
+            "Visible timeline clips or their positions changed. A viewport shift can look the same; "
+            "stopped without sending Undo."
+        )
+
+
 def _verify_timeline_length(
     before: dict[str, Any], after: dict[str, Any], *, fps: float = 30.0, undo_once: bool = False
 ) -> None:
-    """Fail closed if duration is unavailable; undo only a verified, same-editor loss."""
+    """Use total duration plus visible clip fingerprints on the read-only ruler path."""
     old, new = before.get("total_tc"), after.get("total_tc")
-    same_window = all(before.get(k) is not None and before[k] == after.get(k)
-                      for k in ("pid", "editor_window_id"))
+    same_window = all(before.get(k) is not None and before[k] == after.get(k) for k in _EDITOR_KEYS[:2])
     name = before.get("draft_name")
     same_draft = bool(name and name == after.get("draft_name"))
     if not same_window or (name and not same_draft) or not old or not new:
         raise TimelineSafetyError("Could not verify the same timeline and duration; stopped without sending Undo.")
     if old == new:
-        return
-    try:
-        delta = _parse_timecode_sec(new, fps) - _parse_timecode_sec(old, fps)
-    except (ValueError, UIError) as exc:
-        raise TimelineSafetyError("Unrecognized timeline duration; stopped without sending Undo.") from exc
-    if abs(delta) <= 0.25:
+        delta = 0.0
+    else:
+        try:
+            delta = _parse_timecode_sec(new, fps) - _parse_timecode_sec(old, fps)
+            if not math.isfinite(delta):
+                raise ValueError("non-finite duration")
+        except (ValueError, UIError) as exc:
+            raise TimelineSafetyError("Unrecognized timeline duration; stopped without sending Undo.") from exc
+    if abs(delta) <= (1e-6 if undo_once else .25):
+        if undo_once:
+            _verify_seek_fingerprint(before, after)
         return
 
     message = f"Unexpected timeline duration change ({old} → {new})."
-    if not (undo_once and delta < 0 and same_draft and core.FOCUS_GUARD and _is_jianying_frontmost()):
+    reliable_names = before.get("draft_name_verified") and after.get("draft_name_verified")
+    if not (undo_once and delta < -.25 and same_draft and reliable_names and core.FOCUS_GUARD
+            and _is_jianying_frontmost() and _same_timeline_viewport(before, after)
+            and before.get("timeline_fingerprint") and after.get("timeline_fingerprint")):
         raise TimelineSafetyError(message + " Stopped without sending Undo; inspect the active draft.")
     try:
         check_focus_guard(stage="timeline_safety_undo")
-        # Recheck immediately before the single Undo, so we never target another draft.
-        live = _detect_editor_draft_identity()
-        if any(live.get(k) != after.get(k) for k in ("pid", "editor_window_id", "draft_name", "total_tc")):
+        # A duration loss—not missing labels—triggers Undo. Verify the exact active draft
+        # and its visible state again immediately before sending the single targeted keystroke.
+        live = _detect_editor_draft_identity(include_fingerprint=True)
+        if (any(live.get(k) != after.get(k) for k in (*_EDITOR_KEYS, "total_tc"))
+                or not live.get("draft_name_verified")):
             raise TimelineSafetyError(message + " Timeline changed again; no Undo sent.")
+        _verify_seek_fingerprint(after, live)
         result = cua_call("hotkey", {
             "pid": before["pid"], "window_id": before["editor_window_id"],
             "keys": [core.PRIMARY_MOD, "z"], "delivery_mode": "foreground",
@@ -398,16 +476,19 @@ def _verify_timeline_length(
         if result.get("code") or result.get("refusal") or result.get("ok") is False:
             raise TimelineSafetyError(message + " Undo was refused; inspect the active draft.")
         time.sleep(0.35)
-        restored = _detect_editor_draft_identity()
+        restored = _detect_editor_draft_identity(include_fingerprint=True)
     except core.FocusYieldedError as exc:
         raise TimelineSafetyError(message + " Focus was yielded; no further input sent.") from exc
     except TimelineSafetyError:
         raise
     except Exception as exc:
         raise TimelineSafetyError(message + " Could not verify Undo; inspect the active draft.") from exc
-    if any(restored.get(k) != before.get(k) for k in ("pid", "editor_window_id", "draft_name", "total_tc", "timeline_clips")):
+    if (any(restored.get(k) != before.get(k) for k in (*_EDITOR_KEYS, "total_tc"))
+            or not restored.get("draft_name_verified")
+            or not _same_timeline_viewport(before, restored)
+            or not _same_timeline_fingerprint(before["timeline_fingerprint"], restored.get("timeline_fingerprint"))):
         raise TimelineSafetyError(message + " Undo did not verify restoration; inspect the active draft.")
-    raise TimelineSafetyError(message + " Undo restored the previous timeline; operation stopped.")
+    raise TimelineSafetyError(message + " Undo restored the previous visible timeline; operation stopped.")
 
 
 def _seek_timeline(
@@ -424,15 +505,18 @@ def _seek_timeline(
     wid = ed_win["window_id"]
     bounds = ed_win["bounds"]
     zoomed_fit = _zoom_timeline_fit(pid, ed_win)
-
+    _clear_clip_selection(pid, ed_win)
     prog = _read_timeline_progress(pid, ed_win, fps=fps)
     obs = prog["obs"]
     total_sec = prog["total_sec"]
-    clips = [o for o in obs if (o.get("label") or "").startswith("MTLSVideoP:")]
-    if not clips:
-        clips = [o for o in obs if (o.get("label") or "").startswith("MTLS")]
-    if not clips:
-        raise UIError("No timeline segments (MTLS*) found to calibrate timeline ruler.")
+    visible_clips = [o for o in obs if _TIMELINE_CLIP_LABEL.match(str(o.get("label") or ""))]
+    ruler_view = {
+        "timeline_fingerprint": _timeline_fingerprint(obs),
+        "timeline_viewport": _timeline_viewport(bounds),
+    }
+    if not ruler_view["timeline_fingerprint"] or not ruler_view["timeline_viewport"]:
+        raise TimelineSafetyError("Visible timeline coverage was incomplete; no ruler click sent.")
+    clips = [o for o in visible_clips if (o.get("label") or "").startswith("MTLSVideoP:")] or visible_clips
 
     clips.sort(key=lambda o: o["frame"]["x"])
     x_left = min(c["frame"]["x"] for c in clips)
@@ -446,7 +530,7 @@ def _seek_timeline(
     else:
         ruler_y = min(c["frame"]["y"] for c in clips) - 24.0
     # Clamp ruler_y safely above the top-most timeline segment
-    min_clip_y = min(c["frame"]["y"] for c in clips)
+    min_clip_y = min(c["frame"]["y"] for c in visible_clips)
     if ruler_y >= min_clip_y - 4.0:
         ruler_y = max(bounds["y"] + bounds["height"] * 0.56, min_clip_y - 18.0)
 
@@ -454,12 +538,17 @@ def _seek_timeline(
         raise TimelineSafetyError("Could not locate a safe ruler position above the timeline clips.")
     if not prog.get("total_tc"):
         raise TimelineSafetyError("Could not read timeline duration before seeking; no ruler click sent.")
-    _clear_clip_selection(pid, ed_win)
 
     def _click_ruler(x: float) -> dict[str, Any]:
-        before = _detect_editor_draft_identity(pid, ed_win)
-        if not before.get("total_tc"):
-            raise TimelineSafetyError("Could not verify timeline duration before ruler click.")
+        try:
+            before = _detect_editor_draft_identity(include_fingerprint=True)
+        except UIError as exc:
+            raise TimelineSafetyError("Could not verify the active editor before ruler click.") from exc
+        if before.get("pid") != pid or before.get("editor_window_id") != wid:
+            raise TimelineSafetyError("Editor window changed; no ruler click or Undo sent.")
+        if before.get("total_tc") != prog["total_tc"]:
+            raise TimelineSafetyError("Timeline duration changed since calibration; no ruler click sent.")
+        _verify_seek_fingerprint(ruler_view, before)
         try:
             click_frame_center(pid, ed_win, {"x": x - 3.0, "y": ruler_y - 6.0, "w": 6.0, "h": 12.0}, delivery_mode="background")
         except core.FocusYieldedError:
@@ -468,7 +557,7 @@ def _seek_timeline(
             raise TimelineSafetyError("Ruler click could not be verified; stopped.") from exc
         time.sleep(0.45)
         try:
-            after = _detect_editor_draft_identity(pid, ed_win)
+            after = _detect_editor_draft_identity(include_fingerprint=True)
         except Exception as exc:
             raise TimelineSafetyError("Could not verify timeline after ruler click; stopped.") from exc
         _verify_timeline_length(before, after, fps=fps, undo_once=True)
@@ -1253,8 +1342,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
     core.KEEP_SESSION = True  # already cleaned up above
     return _emit({"ok": True, "stopped_jianying": stopped, "ended_sessions": ended_sessions})
 
-def _detect_editor_draft_identity(pid: int | None = None, ed_win: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Read-only fingerprint of the draft currently open in JianYing Editor (title bar name + timeline clip signature)."""
+def _detect_editor_draft_identity(
+    pid: int | None = None, ed_win: dict[str, Any] | None = None, *, include_fingerprint: bool = False,
+) -> dict[str, Any]:
+    """Read current draft identity and, on demand, the visible timeline inventory."""
     if pid is None:
         pid = get_main_pid()
     if not pid:
@@ -1272,24 +1363,28 @@ def _detect_editor_draft_identity(pid: int | None = None, ed_win: dict[str, Any]
         {"pid": pid, "window_id": wid, "tree_format": "elements", "max_elements": 600, "include_screenshot": False},
         allow_fail=True,
     )
+    if st.get("code") or st.get("refusal") or st.get("ok") is False:
+        raise UIError("The active editor window state could not be read.")
+    if any(st.get(key) not in (None, expected) for key, expected in (("pid", pid), ("window_id", wid))):
+        raise UIError("The timeline snapshot belongs to a different editor window.")
     obs = st.get("observations") or []
     els = st.get("elements") or []
     detected_name: str | None = None
+    name_verified = False
 
     # 1) Direct label match on title bar draft-name element
     for item in els + obs:
         lbl = str(item.get("label") or "").strip()
         val = str(item.get("value") or item.get("title") or "").strip()
         low = lbl.lower()
-        if any(k in low for k in ("draftname", "draft_name", "projectname", "project_name", "titlebardraft")):
-            cand = val or lbl.split(":", 1)[-1].strip()
-            if cand and cand != "剪映专业版":
+        if any(k in low for k in (
+                "draftname", "draft_name", "projectname", "project_name", "titlebardraft", "editordrafttitle")):
+            # A named accessibility control alone is not a project name. Require its
+            # value or an explicitly supplied name after the machine-readable prefix.
+            cand = (lbl.split(":", 1)[1].strip() if ":" in lbl else "") or val
+            if cand and cand not in ("剪映专业版", "JianyingPro", "CapCut", lbl):
                 detected_name = cand
-                break
-        if lbl.startswith(("DraftName:", "EditorDraftTitle:", "TitleBarDraftName:")):
-            cand = lbl.split(":", 1)[1].strip()
-            if cand:
-                detected_name = cand
+                name_verified = True
                 break
 
     # 2) Fallback: center-top titlebar static text in Editor window
@@ -1308,11 +1403,13 @@ def _detect_editor_draft_identity(pid: int | None = None, ed_win: dict[str, Any]
                 detected_name = txt
                 break
 
-    # 3) Window title fallback (some builds show "剪映专业版 - <draft>")
-    if not detected_name:
-        wt = str(ed_win.get("title") or "").strip()
-        if " - " in wt:
-            detected_name = wt.split(" - ", 1)[1].strip()
+    # 3) Structured window title is stronger than a guessed centered-text label.
+    wt = str(ed_win.get("title") or "").strip()
+    if not name_verified and " - " in wt:
+        app, draft_name = wt.split(" - ", 1)
+        if draft_name.strip() and app.casefold() in ("剪映专业版", "jianyingpro", "jianying pro", "capcut"):
+            detected_name = draft_name.strip()
+            name_verified = True
 
     tl_clips = sorted(
         {str(o.get("label")) for o in obs if str(o.get("label") or "").startswith("MTLSVideoP:")}
@@ -1324,10 +1421,17 @@ def _detect_editor_draft_identity(pid: int | None = None, ed_win: dict[str, Any]
             total_tc = lbl.split("|", 1)[1].strip()
             break
 
-    return {
+    identity = {
         "pid": pid,
         "editor_window_id": wid,
         "draft_name": detected_name,
         "timeline_clips": tl_clips,
         "total_tc": total_tc,
     }
+    if include_fingerprint:
+        identity.update(
+            draft_name_verified=name_verified,
+            timeline_fingerprint=None if st.get("truncated") or len(obs) >= 600 else _timeline_fingerprint(obs),
+            timeline_viewport=_timeline_viewport(bounds),
+        )
+    return identity

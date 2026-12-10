@@ -13,10 +13,14 @@ from __future__ import annotations
 
 import argparse
 import json
+from fractions import Fraction
+import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 IS_WIN = sys.platform == "win32"
@@ -59,29 +63,34 @@ def _find_video_track(plan: dict[str, Any], track_name: str | None) -> dict[str,
     raise ValueError(f"Video track {track_name!r} not found (available: {avail}).")
 
 
-def _compute_shots(track: dict[str, Any], plan: dict[str, Any]) -> list[dict[str, Any]]:
+def _compute_shots(track: dict[str, Any], plan: dict[str, Any], *, exact: bool = False) -> list[dict[str, Any]]:
+    from build_from_plan import _compute_seg_timing, _to_us
+
+    def seconds(us: int) -> float:
+        value = us / 1_000_000
+        return value if exact else round(value, 3)
+
     media_root = Path(plan["media_root"]).expanduser().resolve() if plan.get("media_root") else None
     media_map = {str(k): str(v) for k, v in (plan.get("media") or {}).items()}
     shots: list[dict[str, Any]] = []
     cursor = 0.0
     for idx, seg in enumerate(track.get("segments") or []):
-        start_s = float(seg["start"]) if seg.get("start") is not None else cursor
-        if seg.get("duration") is not None:
-            dur_s = float(seg["duration"])
-        elif seg.get("end") is not None:
-            dur_s = float(seg["end"]) - start_s
-        else:
-            raise ValueError(f"Segment #{idx} missing duration/end.")
-        end_s = start_s + dur_s
-        cursor = end_s
+        start, duration = _compute_seg_timing(seg, cursor, f"video segment #{idx}")
+        if not all(math.isfinite(v) for v in (start, duration)):
+            raise ValueError(f"Video segment #{idx} timing is not finite.")
+        start_us, dur_us = _to_us(start), _to_us(duration)
+        if dur_us <= 0:
+            raise ValueError(f"Video segment #{idx} has zero duration at builder precision.")
+        end_us = start_us + dur_us
+        cursor = end_us / 1_000_000
         src_raw = str(seg.get("src") or "")
         resolved = _resolve_media_path(src_raw, media_map, media_root) if src_raw else None
         shots.append(
             {
                 "index": idx,
-                "start_sec": round(start_s, 3),
-                "end_sec": round(end_s, 3),
-                "duration_sec": round(dur_s, 3),
+                "start_sec": seconds(start_us),
+                "end_sec": seconds(end_us),
+                "duration_sec": seconds(dur_us),
                 "src": src_raw,
                 "resolved_path": str(resolved) if resolved else None,
                 "file_name": resolved.name if resolved else None,
@@ -97,14 +106,18 @@ def _compute_shots(track: dict[str, Any], plan: dict[str, Any]) -> list[dict[str
 
 
 def _pick_target_index(shots: list[dict[str, Any]], index: int | None, at_sec: float | None) -> int:
+    if not shots:
+        raise ValueError("Target video track contains no shots.")
     if index is not None:
         if index < 0 or index >= len(shots):
             raise IndexError(f"Shot --index {index} out of range (0..{len(shots) - 1}).")
         return index
     if at_sec is not None:
         t = float(at_sec)
+        if not math.isfinite(t) or t < 0:
+            raise ValueError("--at must be a finite, nonnegative timeline timestamp.")
         for s in shots:
-            if s["start_sec"] - 1e-6 <= t < s["end_sec"] + 1e-6:
+            if s["start_sec"] <= t < s["end_sec"]:
                 return s["index"]
         raise ValueError(f"No video shot covers timestamp --at {t}s (timeline ends at {shots[-1]['end_sec']}s).")
     raise ValueError("Specify either --index <N> or --at <seconds> to target a shot.")
@@ -136,12 +149,91 @@ def cmd_list_shots(args: argparse.Namespace) -> int:
     return 0
 
 
+def _replacement_duration_us(path: Path, ffprobe: str, *, is_image: bool) -> int:
+    """Read the video duration, not a potentially longer audio/container duration."""
+    proc = subprocess.run(
+        [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if proc.returncode:
+        raise ValueError(f"Failed to probe replacement clip {path.name}: {proc.stderr.strip()}")
+    probe = json.loads(proc.stdout)
+    streams = probe.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if video is None or (video.get("disposition") or {}).get("attached_pic"):
+        raise ValueError(f"Replacement {path.name} has no primary video or image stream.")
+    if is_image:
+        return 0
+
+    candidates: list[Fraction] = []
+    try:
+        candidates.append(Fraction(str(video["duration_ts"])) * Fraction(str(video["time_base"])))
+    except (KeyError, ValueError, ZeroDivisionError):
+        pass
+    try:
+        candidates.append(Fraction(str(video["duration"])))
+    except (KeyError, ValueError, ZeroDivisionError):
+        pass
+    for key, val in (video.get("tags") or {}).items():
+        if key.upper() != "DURATION":
+            continue
+        try:
+            hh, mm, ss = str(val).split(":")
+            candidates.append(3600 * Fraction(hh) + 60 * Fraction(mm) + Fraction(ss))
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+    duration = next((d for d in candidates if d > 0), None)
+    # A bare video stream may not advertise its own duration. Only fall back to
+    # the container when no other timed stream can extend it.
+    if duration is None and len(streams) == 1:
+        try:
+            duration = Fraction(str((probe.get("format") or {})["duration"]))
+        except (KeyError, ValueError, ZeroDivisionError):
+            pass
+    result = int(duration * 1_000_000) if duration is not None else 0
+    if result <= 0:
+        raise ValueError(f"Could not verify video duration for replacement {path.name}.")
+    return result
+
+
+def _pin_moved_plan_references(plan: dict[str, Any], source_parent: Path, media_root: Path | None) -> None:
+    """Pin references the builder resolves relative to the plan, not its process cwd."""
+    from build_from_plan import _resolve_aux_file
+
+    def pin(value: Any) -> Any:
+        if isinstance(value, str) and value.strip() and not Path(value.strip()).expanduser().is_absolute():
+            return str(_resolve_aux_file(value.strip(), source_parent, media_root))
+        return value
+
+    if plan.get("leaders_file"):
+        plan["leaders_file"] = pin(plan["leaders_file"])
+    rules = plan.get("subtitle_rules")
+    if isinstance(rules, dict) and "glossary" in rules:
+        glossary = rules["glossary"]
+        rules["glossary"] = [pin(v) for v in glossary] if isinstance(glossary, list) else pin(glossary)
+    cards = plan.get("lower_third")
+    for card in cards if isinstance(cards, list) else [cards]:
+        if isinstance(card, dict) and "font_path" in card:
+            card["font_path"] = pin(card["font_path"])
+
+
+def _plan_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Plan destination is not a regular file: {path}")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def cmd_replace_shot(args: argparse.Namespace) -> int:
     import media_tools
 
+    original_id = _plan_fingerprint(Path(args.plan).expanduser().resolve())
     plan_path, plan = _load_plan(args.plan)
     track = _find_video_track(plan, args.track)
-    shots = _compute_shots(track, plan)
+    shots = _compute_shots(track, plan, exact=True)
     target_idx = _pick_target_index(shots, args.index, args.at)
     old_shot = shots[target_idx]
     seg = track["segments"][target_idx]
@@ -151,46 +243,62 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
 
     new_src_key = args.new_src.strip()
     new_path = _resolve_media_path(new_src_key, media_map, media_root)
-    if not new_path.exists():
+    if not new_path.is_file():
         return _emit({"ok": False, "error": f"Replacement media file not found: {new_path}"}, code=1)
 
-    ffprobe_bin = media_tools._find_binary("ffprobe")
-    meta = media_tools.probe_file(new_path, ffprobe_bin)
-    if not meta.get("ok"):
-        return _emit({"ok": False, "error": f"Failed to probe replacement clip: {meta.get('error')}"}, code=1)
-
-    file_dur = float(meta.get("duration_sec") or 0.0)
+    timeline_start_us = round(old_shot["start_sec"] * 1_000_000)
     dur_s = old_shot["duration_sec"]
+    dur_us = round(dur_s * 1_000_000)
     speed = float(args.speed) if args.speed is not None else float(seg.get("speed", 1.0))
-    needed_src_dur = dur_s * speed
+    requested_start = float(args.src_start) if args.src_start is not None else 0.0
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Replacement speed must be finite and > 0.")
+    if not math.isfinite(requested_start) or requested_start < 0:
+        raise ValueError("Replacement source start must be finite and >= 0.")
+    if not math.isfinite(dur_us * speed) or not math.isfinite(requested_start * 1_000_000):
+        raise ValueError("Replacement speed or source start exceeds supported timing range.")
 
     is_image = new_path.suffix.lower() in media_tools.IMAGE_EXTS
-    if not is_image and file_dur > 0:
-        if needed_src_dur > file_dur + 0.02:
-            if args.auto_fit_speed:
-                speed = max(0.25, round((file_dur - 0.05) / max(0.1, dur_s), 3))
-                needed_src_dur = dur_s * speed
-            else:
-                return _emit(
-                    {
-                        "ok": False,
-                        "error": (
-                            f"Replacement clip {new_path.name} ({file_dur:.2f}s) is shorter than required "
-                            f"{needed_src_dur:.2f}s (shot {dur_s:.2f}s @ {speed}x). "
-                            "Pick a longer clip or pass --auto-fit-speed / lower --speed."
-                        ),
-                    },
-                    code=1,
-                )
-        if args.src_start is not None:
-            new_src_start = float(args.src_start)
-        else:
-            headroom = max(0.0, file_dur - needed_src_dur)
-            new_src_start = round(min(1.0, headroom * 0.25), 2)
-        if new_src_start + needed_src_dur > file_dur + 0.02:
-            new_src_start = round(max(0.0, file_dur - needed_src_dur - 0.02), 2)
+    file_us = _replacement_duration_us(new_path, media_tools._find_binary("ffprobe"), is_image=is_image)
+    if is_image:
+        if requested_start != 0:
+            raise ValueError("A still image has no source trim; omit --src-start or set it to 0.")
+        new_src_start = 0.0
     else:
-        new_src_start = float(args.src_start or 0.0)
+        # Match the builder's material limit too, which can be more conservative
+        # than ffprobe on sub-millisecond frame boundaries.
+        try:
+            from pyJianYingDraft import VideoMaterial
+        except ImportError:
+            pass
+        else:
+            material_us = int(VideoMaterial(str(new_path)).duration)
+            if material_us > 0:
+                file_us = min(file_us, material_us)
+        start_us = round(requested_start * 1_000_000)
+        available_us = file_us - start_us
+        needed_us = round(dur_us * speed)
+        if needed_us > available_us and args.auto_fit_speed and available_us > 0:
+            min_speed = .25
+            # Round down, never up past the available source. If the shortest
+            # allowed speed still does not fit, do not stage or write anything.
+            fit_speed = (available_us * 1000 // dur_us) / 1000
+            speed = min(speed, max(min_speed, fit_speed))
+            needed_us = max((dur_us + 3) // 4, round(dur_us * speed))
+        if available_us <= 0 or not 0 < needed_us <= available_us:
+            autofit = " Automatic fitting does not go below 0.25x." if args.auto_fit_speed else " Try --auto-fit-speed, a lower --speed, or an earlier --src-start."
+            raise ValueError(
+                f"Replacement clip {new_path.name} has too little source after {requested_start:.6f}s "
+                f"({max(0, available_us) / 1_000_000:.6f}s available, "
+                f"{needed_us / 1_000_000:.6f}s needed for {dur_s:.6f}s at {speed:.6g}x)."
+                + autofit
+            )
+        if args.src_start is None:
+            start_us = min(1_000_000, (file_us - needed_us) // 4)
+        new_src_start = start_us / 1_000_000
+        # VideoSegment recalculates target duration from source duration / speed.
+        # Represent the speed as the exact ratio of the chosen integer time ranges.
+        speed = needed_us / dur_us
 
     # Register replacement in plan['media'] safely without clobbering an alias shared by other segments
     if args.alias:
@@ -224,7 +332,7 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
         seg["src"] = new_src_key
 
     seg["src_start"] = new_src_start
-    if abs(speed - 1.0) > 1e-4 or "speed" in seg:
+    if speed != 1.0 or "speed" in seg:
         seg["speed"] = speed
     if args.color_profile is not None:
         seg["color_profile"] = args.color_profile
@@ -240,16 +348,21 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
         plan["draft_name"] = f"{plan.get('draft_name', 'draft')}_swap{target_idx}"
 
     out_plan_path = Path(args.output).expanduser().resolve() if args.output else plan_path
+    if out_plan_path.parent != plan_path.parent:
+        _pin_moved_plan_references(plan, plan_path.parent, media_root)
+    expected_destination = original_id if out_plan_path == plan_path else _plan_fingerprint(out_plan_path)
+    if _plan_fingerprint(plan_path) != original_id:
+        raise RuntimeError(f"Input plan changed while checking replacement; not modifying {plan_path}")
+    payload = json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False)
     out_plan_path.parent.mkdir(parents=True, exist_ok=True)
-    out_plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
 
     result: dict[str, Any] = {
         "ok": True,
-        "plan_written": str(out_plan_path),
+        "plan_written": None,
         "draft_name": plan.get("draft_name"),
         "track": track.get("name"),
         "replaced_index": target_idx,
-        "time_range_sec": [old_shot["start_sec"], old_shot["end_sec"]],
+        "time_range_sec": [timeline_start_us / 1_000_000, (timeline_start_us + dur_us) / 1_000_000],
         "duration_sec": dur_s,
         "old_src": old_shot["src"],
         "old_file": old_shot["file_name"],
@@ -264,23 +377,44 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
         },
     }
 
-    if args.build:
-        builder = SCRIPTS_DIR / "build_from_plan.py"
-        cmd = [sys.executable, str(builder), "--plan", str(out_plan_path)]
-        if args.root:
-            cmd += ["--root", args.root]
-        if args.allow_replace:
-            cmd.append("--allow-replace")
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        try:
-            result["build"] = json.loads(proc.stdout)
-        except Exception:
-            result["build"] = {"ok": proc.returncode == 0, "raw": (proc.stdout or proc.stderr).strip()}
-        if proc.returncode != 0:
-            result["ok"] = False
-            return _emit(result, code=1)
-
-    return _emit(result)
+    fd, staged_name = tempfile.mkstemp(prefix=".plan_swap_", suffix=".json", dir=out_plan_path.parent)
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        if args.build:
+            builder = SCRIPTS_DIR / "build_from_plan.py"
+            cmd = [sys.executable, str(builder), "--plan", str(staged)]
+            if args.root:
+                cmd += ["--root", args.root]
+            if args.allow_replace:
+                cmd.append("--allow-replace")
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"},
+            )
+            try:
+                built = json.loads(proc.stdout)
+                if not isinstance(built, dict):
+                    raise ValueError("Expected builder result object")
+            except ValueError:
+                built = {"ok": False, "raw": (proc.stdout or proc.stderr).strip()}
+            result["build"] = built
+            if proc.returncode or built.get("ok") is not True:
+                result["ok"] = False
+                result["error"] = built.get("error") or "Draft build did not succeed; original and destination plans were left unchanged."
+                return _emit(result, code=1)
+        if _plan_fingerprint(out_plan_path) != expected_destination:
+            raise RuntimeError(f"Plan destination changed while building; not overwriting {out_plan_path}")
+        if expected_destination is not None and not IS_WIN:
+            os.chmod(staged, stat.S_IMODE(out_plan_path.stat().st_mode))
+        os.replace(staged, out_plan_path)
+        result["plan_written"] = str(out_plan_path)
+        return _emit(result)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
@@ -289,7 +423,7 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
 
     plan_path, plan = _load_plan(args.plan)
     track = _find_video_track(plan, args.track)
-    shots = _compute_shots(track, plan)
+    shots = _compute_shots(track, plan, exact=True)
     target_idx = _pick_target_index(shots, args.index, args.at)
     target = shots[target_idx]
 
@@ -428,7 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--alias", help="Optional alias key to register under plan['media'].")
     p_rp.add_argument("--src-start", type=float, default=None, help="Optional source trim start seconds (default: smart auto).")
     p_rp.add_argument("--speed", type=float, default=None, help="Optional speed override.")
-    p_rp.add_argument("--auto-fit-speed", action="store_true", help="Auto-adjust speed if replacement clip is slightly shorter.")
+    p_rp.add_argument("--auto-fit-speed", action="store_true", help="Slow down a short replacement if it fits at 0.25x or faster.")
     p_rp.add_argument("--color-profile", default=None, help="Optional replacement color_profile key.")
     p_rp.add_argument("--volume", type=float, default=None, help="Optional replacement clip volume.")
     p_rp.add_argument("--reset-clip", action="store_true", help="Clear previous crop/scale/zoom keyframes on the replaced shot.")

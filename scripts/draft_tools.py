@@ -874,17 +874,38 @@ def cmd_pack_draft(args: argparse.Namespace) -> int:
         print(f"ERROR: output bundle already exists: {out_dir} (pass --force to overwrite).", file=sys.stderr)
         return 1
 
-    # Read primary plaintext JSON BEFORE staging or touching target
-    ok_c, data_c, state_c = _is_plaintext_json(src_dir / "draft_content.json")
-    ok_i, data_i, state_i = _is_plaintext_json(src_dir / "draft_info.json")
-    base_data = data_c if ok_c else data_i
-    if not isinstance(base_data, dict):
-        print(
-            f"ERROR: no plaintext draft JSON to pack (content={state_c}, info={state_i}). "
-            "Use the pre-UI unencrypted backup draft.",
-            file=sys.stderr,
-        )
+    def unreadable_source(error: str) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "source_draft": str(src_dir),
+                              "bundle_dir": str(out_dir), "error": error}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR: {error}", file=sys.stderr)
         return 2
+
+    # JianYing may leave the old, plaintext builder output in draft_content.json
+    # after encrypting its current draft_info.json. A present but unreadable
+    # draft_info is not equivalent to a content-only Windows/plaintext backup.
+    info_path = src_dir / "draft_info.json"
+    has_info = os.path.lexists(info_path)
+    try:
+        ok_i, data_i, state_i = _is_plaintext_json(info_path)
+    except OSError as exc:
+        return unreadable_source(f"Cannot read the current draft_info.json: {exc}. Use a separate plaintext backup draft.")
+    has_info = has_info or state_i != "missing"
+    if has_info and not (ok_i and isinstance(data_i, dict)):
+        return unreadable_source(
+            f"Current draft_info.json is opaque, malformed or not a JSON object ({state_i}). "
+            "Refusing to package draft_content.json as the current draft; it may be stale. "
+            "Pass a separate plaintext backup draft directory explicitly."
+        )
+
+    ok_c, data_c, state_c = _is_plaintext_json(src_dir / "draft_content.json")
+    base_data = data_i if ok_i else data_c
+    if not isinstance(base_data, dict):
+        return unreadable_source(
+            f"No plaintext draft JSON to pack (content={state_c}, info={state_i}). "
+            "Pass a separate plaintext backup draft directory explicitly."
+        )
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     stage_parent = Path(tempfile.mkdtemp(prefix=f".tmp_pack_{os.getpid()}_", dir=str(out_dir.parent)))
@@ -983,11 +1004,15 @@ def cmd_pack_draft(args: argparse.Namespace) -> int:
                 _rewrite_draft_json_paths(data, mapper)
                 fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-        # Guarantee both top-level draft_content.json and draft_info.json exist in plaintext inside bundle
-        if (stage_dir / "draft_content.json").exists() and not _is_plaintext_json(stage_dir / "draft_info.json")[0]:
-            shutil.copy2(stage_dir / "draft_content.json", stage_dir / "draft_info.json")
-        elif (stage_dir / "draft_info.json").exists() and not _is_plaintext_json(stage_dir / "draft_content.json")[0]:
-            shutil.copy2(stage_dir / "draft_info.json", stage_dir / "draft_content.json")
+        # Supply a compatibility copy only if draft_info was genuinely absent
+        # in the input. If it appeared or became unreadable during staging, the
+        # verification below must reject it rather than overwrite it.
+        staged_info = stage_dir / "draft_info.json"
+        staged_content = stage_dir / "draft_content.json"
+        if not has_info and not os.path.lexists(staged_info) and staged_content.is_file():
+            shutil.copy2(staged_content, staged_info)
+        elif _is_plaintext_json(staged_info)[0] and not _is_plaintext_json(staged_content)[0]:
+            shutil.copy2(staged_info, staged_content)
 
         _rewrite_meta_info_paths(stage_dir / "draft_meta_info.json", mapper)
 
@@ -1849,7 +1874,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.set_defaults(func=cmd_remap_paths)
 
     p_pk = sub.add_parser("pack-draft", help="Pack a draft + all referenced media into a portable self-contained folder.")
-    p_pk.add_argument("draft", help="Source draft name or path.")
+    p_pk.add_argument("draft", help="Plaintext source draft name or path; for encrypted drafts, pass a separate plaintext backup.")
     p_pk.add_argument("-o", "--output", required=True, help="Destination portable bundle directory.")
     p_pk.add_argument("--target-root", help="Absolute path where this bundle will live on the render machine (e.g. D:\\Render\\my_draft).")
     p_pk.add_argument("--target-os", choices=["auto", "windows", "posix"], default="auto")

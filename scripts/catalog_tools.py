@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import sys
 from typing import Any
 
@@ -212,18 +213,30 @@ def cmd_annotate(args: argparse.Namespace) -> int:
     cat_path = Path(args.catalog).expanduser().resolve()
     if not cat_path.exists():
         return _emit({"ok": False, "error": f"Catalog not found: {cat_path}"}, code=1)
-    catalog = json.loads(cat_path.read_text(encoding="utf-8-sig"))
+    original = cat_path.read_bytes()
+    catalog = json.loads(original.decode("utf-8-sig"))
     clips: list[dict[str, Any]] = catalog.get("clips") or []
 
-    def _find_clip(key: str) -> dict[str, Any] | None:
-        kl = key.strip().lower()
-        for c in clips:
-            if c.get("id", "").lower() == kl or c.get("file", "").lower() == kl or kl in c.get("file", "").lower():
-                return c
-        return None
+    def file_key(value: Any) -> str:
+        return str(value or "").replace(chr(92), "/").strip().casefold()
+
+    def find_candidates(key: str) -> list[dict[str, Any]]:
+        ident = key.casefold()
+        file = file_key(key)
+        # Stable ID outranks an exact full filename/path, then a unique basename, then a substring.
+        keys = [
+            [c for c in clips if str(c.get("id") or "").casefold() == ident],
+            [c for c in clips if file_key(c.get("file")) == file or file_key(c.get("path") or c.get("abs_path")) == file],
+            [c for c in clips if file_key(c.get("file")).rsplit("/", 1)[-1] == file],
+            [c for c in clips if file in file_key(c.get("file"))],
+        ]
+        return next((group for group in keys if group), [])
 
     updated: list[str] = []
     not_found: list[str] = []
+    ambiguous = {}
+    invalid = []
+    resolved = []
 
     updates_list: list[dict[str, Any]] = []
     if args.updates:
@@ -249,12 +262,26 @@ def cmd_annotate(args: argparse.Namespace) -> int:
     else:
         return _emit({"ok": False, "error": "Provide either --updates <updates.json> or --id <clip_id>."}, code=1)
 
-    for u in updates_list:
-        key = str(u.get("id") or u.get("file") or "").strip()
-        target = _find_clip(key)
-        if target is None:
-            not_found.append(key)
+    if not isinstance(updates_list, list):
+        return _emit({"ok": False, "error": "Updates must be a list of objects; catalog unchanged."}, code=1)
+    for index, u in enumerate(updates_list):
+        key = str(u.get("id") or u.get("file") or "").strip() if isinstance(u, dict) else ""
+        if not key:
+            invalid.append(index)
             continue
+        matches = find_candidates(key)
+        if len(matches) > 1:
+            ambiguous[key] = [{"id": clip.get("id"), "file": clip.get("file")} for clip in matches]
+        elif not matches:
+            not_found.append(key)
+        else:
+            resolved.append((u, matches[0]))
+    if not_found or ambiguous or invalid:
+        return _emit({"ok": False, "error": "One or more selectors are ambiguous, empty, or missing; catalog unchanged.",
+                      "catalog": str(cat_path), "updated_count": 0, "updated": [],
+                      "not_found": not_found, "ambiguous": ambiguous, "invalid_update_indices": invalid}, code=1)
+
+    for u, target in resolved:
         for field in ("description", "shot_type", "quality", "exclude", "exclude_reason"):
             if field in u and u[field] is not None:
                 target[field] = u[field]
@@ -264,8 +291,19 @@ def cmd_annotate(args: argparse.Namespace) -> int:
             target["tags"] = sorted(set(target.get("tags") or []) | {str(x).strip() for x in u["tags"] if str(x).strip()})
         updated.append(target["id"])
 
-    cat_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
-    return _emit({"ok": len(not_found) == 0, "catalog": str(cat_path), "updated_count": len(updated), "updated": updated, "not_found": not_found})
+    if updated:
+        fd, filename = tempfile.mkstemp(prefix=f".{cat_path.name}.", suffix=".tmp", dir=cat_path.parent)
+        temp = Path(filename)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(catalog, f, ensure_ascii=False, indent=2)
+            temp.chmod(cat_path.stat().st_mode & 0o777)
+            if cat_path.read_bytes() != original:
+                return _emit({"ok": False, "error": "Catalog changed since read; retry the update."}, code=1)
+            os.replace(temp, cat_path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return _emit({"ok": True, "catalog": str(cat_path), "updated_count": len(updated), "updated": updated, "not_found": []})
 
 
 def _load_script_lines(script_path: Path, default_dur: float) -> list[dict[str, Any]]:
@@ -586,7 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("annotate", help="Merge visual descriptions, subjects, shot types, or exclusions into catalog.json.")
     p_an.add_argument("--catalog", required=True, help="Path to catalog.json.")
     p_an.add_argument("--updates", help="Path to batch updates JSON array/object.")
-    p_an.add_argument("--id", help="Single clip ID or filename substring.")
+    p_an.add_argument("--id", help="Exact clip ID, exact path/name, or unique filename substring.")
     p_an.add_argument("--desc", help="Visual description.")
     p_an.add_argument("--shot-type", help="Shot type label (e.g. 航拍/全景/中景/特写/采访/空镜).")
     p_an.add_argument("--subjects", help="Comma-separated visible subjects (e.g. 荣县麻辣鸡,红马甲,市民).")

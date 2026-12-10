@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -115,6 +116,61 @@ RES_SHORT_SIDE_PX: dict[str, int] = {
     "2k": 1440,
     "4k": 2160,
 }
+
+def _require_new_export_path(path: Path | None, *, at: str) -> Path:
+    if path is None:
+        raise UIError(f"Could not verify the {at} path before exporting. Choose a new, readable export path in JianYing.")
+    if path.exists() or path.is_symlink():
+        raise UIError(f"Refusing to overwrite an existing {at} file: {path}. Choose a new name or output folder.")
+    return path
+
+
+def _planned_publish_path(render_path: Path | None, output_dir: str | None) -> Path:
+    render_path = _require_new_export_path(render_path, at="JianYing output")
+    if not output_dir:
+        return render_path
+    publish = Path(output_dir).expanduser().resolve() / render_path.name
+    return _require_new_export_path(publish, at="destination")
+
+
+def _publish_new_export(source: Path, target: Path) -> Path:
+    """Publish without overwriting, even when destination is on another volume."""
+    if source.resolve() == target.resolve():
+        return source
+    _require_new_export_path(target, at="destination")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".jy-publish-", dir=target.parent) as tmp:
+        staged = Path(tmp) / target.name
+        shutil.copy2(source, staged)
+        try:
+            os.link(staged, target)
+        except FileExistsError as exc:
+            raise UIError(f"Destination appeared during export; it was not overwritten: {target}. New render retained at {source}.") from exc
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EXDEV, errno.EACCES):
+                raise
+            created = False
+            try:
+                with target.open("xb") as out:
+                    created = True
+                    with staged.open("rb") as data:
+                        shutil.copyfileobj(data, out, length=1024 * 1024)
+                    out.flush()
+                    os.fsync(out.fileno())
+            except FileExistsError as collision:
+                raise UIError(f"Destination appeared during export; it was not overwritten: {target}. New render retained at {source}.") from collision
+            except BaseException:
+                if created:
+                    target.unlink(missing_ok=True)
+                raise
+    # Only remove the separate render after complete publication. An inability to
+    # clean up a duplicate must not invalidate the already verified user output.
+    try:
+        source.unlink()
+    except OSError:
+        pass
+    return target
+
 
 def _backup_existing_output(path: Path | None) -> Path | None:
     if path is None or not path.exists():
@@ -524,28 +580,33 @@ def _export_via_pyjianying_win(args: argparse.Namespace) -> int:
         "60": ExportFramerate.FR_60,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    backup_file = _backup_existing_output(out_file)
+    _require_new_export_path(out_file, at="destination")
     t0 = time.time()
+    staging_dir = Path(tempfile.mkdtemp(prefix=".jy-render-", dir=out_dir))
+    render = staging_dir / out_file.name
+    verified = published = False
     try:
         ctrl = JianyingController()
         ctrl.export_draft(
             args.draft,
-            str(out_file),
+            str(render),
             resolution=res_map.get((args.res or "").lower()),
             framerate=fps_map.get(str(args.fps or "")),
             timeout=args.timeout,
         )
         media_info = _verify_exported_mp4(
-            out_file,
+            render,
             started_at=t0,
             expected_res=args.res,
             expected_fps=args.fps,
         )
-    except Exception:
-        _restore_backup_output(backup_file, out_file)
-        raise
-    else:
-        _cleanup_backup_output(backup_file)
+        verified = True
+        _publish_new_export(render, out_file)
+        published = True
+        media_info["path"] = str(out_file)
+    finally:
+        if published or not verified:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     elapsed = round(time.time() - t0, 2)
     if args.quit_after:
@@ -673,7 +734,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             if args.output_dir:
                 search_dirs.append(Path(args.output_dir).expanduser())
             pre_snap = _snapshot_mp4_dirs(search_dirs)
-            backup_ocr = _backup_existing_output(ocr_target)
+            planned_ocr_dst = _planned_publish_path(ocr_target, args.output_dir)
             t0 = time.time()
             try:
                 cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": cx, "y": cy, "delivery_mode": "foreground"})
@@ -734,21 +795,13 @@ def cmd_export(args: argparse.Namespace) -> int:
                     expected_res=args.res,
                     expected_fps=args.fps,
                 )
+                if found_mp4.resolve() != ocr_target.resolve():
+                    raise UIError(f"Detected export did not match its verified target; file left in place: {found_mp4}")
+                final_path = _publish_new_export(found_mp4, planned_ocr_dst)
+                media_info["path"] = str(final_path)
             except Exception:
-                _restore_backup_output(backup_ocr, ocr_target)
+                # Never unlink a user file or an unverified render on failure.
                 raise
-            else:
-                _cleanup_backup_output(backup_ocr)
-
-            final_path = found_mp4
-            if final_path and args.output_dir:
-                out_dir = Path(args.output_dir).expanduser().resolve()
-                out_dir.mkdir(parents=True, exist_ok=True)
-                dest = out_dir / final_path.name
-                if dest.resolve() != final_path.resolve():
-                    shutil.move(str(final_path), str(dest))
-                    final_path = dest
-                    media_info["path"] = str(final_path)
             if args.close_after and close_ocr:
                 cua_call("click", {"pid": pid, "window_id": exp_win["window_id"], "x": close_ocr["x"] + close_ocr["w"] // 2, "y": close_ocr["y"] + close_ocr["h"] // 2, "delivery_mode": "foreground"}, allow_fail=True)
                 time.sleep(0.4)
@@ -770,8 +823,8 @@ def cmd_export(args: argparse.Namespace) -> int:
             )
         raise UIError("ExportOkBtn not found in Export dialog")
 
-    # Preserve any existing output file via atomic backup so click failure, timeout, or corrupt output never destroys it
-    backup_out = _backup_existing_output(detected_out)
+    # Refuse before clicking Export if either path exists or cannot be checked.
+    planned_dst = _planned_publish_path(detected_out, args.output_dir)
     t0 = time.time()
     done_close_btn = None
     handled_confirm_wids: set[int] = set()
@@ -871,21 +924,11 @@ def cmd_export(args: argparse.Namespace) -> int:
             expected_res=args.res,
             expected_fps=args.fps,
         )
+        final_path = _publish_new_export(detected_out, planned_dst)
+        media_info["path"] = str(final_path)
     except Exception:
-        _restore_backup_output(backup_out, detected_out)
+        # Keep the render and destination intact if attribution or publication fails.
         raise
-    else:
-        _cleanup_backup_output(backup_out)
-
-    final_path = detected_out
-    if final_path and args.output_dir:
-        out_dir = Path(args.output_dir).expanduser().resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        dest = out_dir / final_path.name
-        if dest.resolve() != final_path.resolve():
-            shutil.move(str(final_path), str(dest))
-            final_path = dest
-            media_info["path"] = str(final_path)
 
     if args.close_after and done_close_btn:
         wins_live = list_jianying_windows(pid)

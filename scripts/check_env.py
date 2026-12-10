@@ -293,8 +293,8 @@ def save_machine_profile(
     return payload
 
 # Subdirectories inside a JianYing draft folder that may contain regenerable cache;
-# ASSET_SENSITIVE_SUBDIRS can ALSO hold draft-referenced audio/stickers/resources and
-# are never blindly deleted without inspecting draft references first.
+# A candidate cache can contain draft-referenced audio/stickers/resources.
+# Never delete from any candidate unless all sibling and nested timelines are inspectable.
 CACHE_SUBDIR_NAMES = {
     "resources",
     "common_attachment",
@@ -304,12 +304,6 @@ CACHE_SUBDIR_NAMES = {
     "tmp",
     "temp",
     "video_stabilize",
-    "adjust_mask",
-}
-ASSET_SENSITIVE_SUBDIRS = {
-    "resources",
-    "common_attachment",
-    "matting",
     "adjust_mask",
 }
 PROTECTED_NAMES = {
@@ -397,8 +391,9 @@ def _collect_draft_referenced_paths(
 ) -> tuple[set[Path], bool]:
     """Collect resolved file/dir paths under scope_root (or draft_path) referenced by plaintext draft JSONs.
 
-    Returns (referenced_paths, can_inspect_refs). If neither draft_content.json nor draft_info.json
-    is readable plaintext JSON, can_inspect_refs is False so asset-sensitive folders are preserved.
+    Returns (known references, full timeline visibility). Never treat an older plaintext
+    draft_content.json as proof of the current timeline while saved draft_info.json is opaque.
+    An unreadable nested timeline likewise makes references incomplete.
     """
     draft_resolved = draft_path.resolve()
     scope_resolved = (scope_root or draft_path).resolve()
@@ -414,15 +409,20 @@ def _collect_draft_referenced_paths(
                 json_candidates.append(p)
 
     can_inspect_primary = False
+    has_opaque_timeline = False
     raw_strings: list[str] = []
     for jp in json_candidates:
-        if not jp.is_file():
+        if not jp.exists() and not jp.is_symlink():
             continue
+        is_timeline = jp.name in ("draft_content.json", "draft_info.json")
         try:
-            data = json.loads(jp.read_bytes().decode("utf-8"))
-        except Exception:
+            data = json.loads(jp.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("draft JSON is not an object")
+        except (OSError, UnicodeError, ValueError, RecursionError):
+            has_opaque_timeline |= is_timeline
             continue
-        if jp.name in ("draft_content.json", "draft_info.json"):
+        if is_timeline and jp.parent == draft_path:
             can_inspect_primary = True
         _extract_strings_from_obj(data, raw_strings)
 
@@ -445,7 +445,7 @@ def _collect_draft_referenced_paths(
                     referenced.add(res)
             except Exception:
                 continue
-    return referenced, can_inspect_primary
+    return referenced, can_inspect_primary and not has_opaque_timeline
 
 
 def _is_path_referenced(target: Path, referenced: set[Path]) -> bool:
@@ -467,9 +467,8 @@ def _prune_cache_subdir(
     confirm: bool,
 ) -> dict[str, Any]:
     """Prune unreferenced files inside cdir while preserving draft-referenced assets and reporting delete errors."""
-    is_sensitive = cdir.name.lower() in ASSET_SENSITIVE_SUBDIRS
     total_b = _dir_size_bytes(cdir)
-    if is_sensitive and not can_inspect_refs:
+    if not can_inspect_refs:
         return {
             "path": str(cdir),
             "size_mb": round(total_b / (1024 * 1024), 2),
@@ -585,7 +584,9 @@ def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm:
         total_cache_bytes += cache_b
 
         if prune_target and (prune_target.lower() == "all" or prune_target.lower() in child.name.lower()):
-            can_inspect_refs = draft_can_inspect.get(child.name, False)
+            # Sibling drafts can reference each other's Resources. If any timeline
+            # is opaque, known references are incomplete for the whole draft root.
+            can_inspect_refs = bool(draft_can_inspect) and all(draft_can_inspect.values())
             for cdir, _cb in cache_dirs:
                 res = _prune_cache_subdir(
                     cdir,
@@ -621,6 +622,7 @@ def run_disk_audit(draft_dir: Path, *, prune_target: str | None = None, confirm:
         "prune_target": prune_target,
         "prune_confirmed": bool(confirm),
         "pruned_items": pruned_items,
+        "drafts_with_unknown_references": sorted(name for name, complete in draft_can_inspect.items() if not complete),
         "failed_deletes": all_failed_deletes,
         "freed_mb": round(freed_bytes / (1024 * 1024), 2),
     }
@@ -810,8 +812,11 @@ def main() -> int:
                 c_str = ", ".join(d["cache_subdirs"]) if d["cache_subdirs"] else "none"
                 print(f"  - {d['name']}: {d['total_mb']:.1f} MB (cache {d['cache_mb']:.1f} MB: {c_str}) [{d['draft_info']}] {d['modified']}")
             if da.get("pruned_items"):
-                mode_lbl = "DELETED" if da["prune_confirmed"] else "DRY-RUN (add --confirm to delete)"
+                mode_lbl = "CONFIRMED" if da["prune_confirmed"] else "DRY-RUN (add --confirm to delete)"
                 print(f"  Prune [{mode_lbl}]: {len(da['pruned_items'])} cache dir(s), freed={da['freed_mb']} MB")
+                if da["drafts_with_unknown_references"]:
+                    print("  Cache removal skipped: opaque/incomplete references in "
+                          + ", ".join(da["drafts_with_unknown_references"]))
         return 0 if out["ok"] else 1
 
     # Default basic environment check
