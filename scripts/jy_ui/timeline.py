@@ -340,6 +340,76 @@ def _zoom_timeline_fit(pid: int, ed_win: dict[str, Any]) -> bool:
     time.sleep(0.55)
     return True
 
+class TimelineSafetyError(UIError):
+    """Do not continue or automatically resume a batch after this error."""
+
+
+def _clear_clip_selection(pid: int, ed_win: dict[str, Any]) -> None:
+    """Clear the selection with a window-targeted Escape, never a guessed click."""
+    mode = "foreground" if _is_jianying_frontmost() else "background"
+    if mode == "foreground" or core._FG_ACTIVATED_ONCE:
+        check_focus_guard(stage="clear_clip_selection")
+    try:
+        result = cua_call("press_key", {
+            "pid": pid, "window_id": ed_win["window_id"], "key": "escape",
+            "delivery_mode": mode,
+        })
+    except core.FocusYieldedError:
+        raise
+    except UIError as exc:
+        raise TimelineSafetyError("Could not clear the clip selection; stopped.") from exc
+    if result.get("code") or result.get("refusal") or result.get("ok") is False:
+        raise TimelineSafetyError("Could not clear the clip selection; stopped before further timeline actions.")
+
+
+def _verify_timeline_length(
+    before: dict[str, Any], after: dict[str, Any], *, fps: float = 30.0, undo_once: bool = False
+) -> None:
+    """Fail closed if duration is unavailable; undo only a verified, same-editor loss."""
+    old, new = before.get("total_tc"), after.get("total_tc")
+    same_window = all(before.get(k) is not None and before[k] == after.get(k)
+                      for k in ("pid", "editor_window_id"))
+    name = before.get("draft_name")
+    same_draft = bool(name and name == after.get("draft_name"))
+    if not same_window or (name and not same_draft) or not old or not new:
+        raise TimelineSafetyError("Could not verify the same timeline and duration; stopped without sending Undo.")
+    if old == new:
+        return
+    try:
+        delta = _parse_timecode_sec(new, fps) - _parse_timecode_sec(old, fps)
+    except (ValueError, UIError) as exc:
+        raise TimelineSafetyError("Unrecognized timeline duration; stopped without sending Undo.") from exc
+    if abs(delta) <= 0.25:
+        return
+
+    message = f"Unexpected timeline duration change ({old} → {new})."
+    if not (undo_once and delta < 0 and same_draft and core.FOCUS_GUARD and _is_jianying_frontmost()):
+        raise TimelineSafetyError(message + " Stopped without sending Undo; inspect the active draft.")
+    try:
+        check_focus_guard(stage="timeline_safety_undo")
+        # Recheck immediately before the single Undo, so we never target another draft.
+        live = _detect_editor_draft_identity()
+        if any(live.get(k) != after.get(k) for k in ("pid", "editor_window_id", "draft_name", "total_tc")):
+            raise TimelineSafetyError(message + " Timeline changed again; no Undo sent.")
+        result = cua_call("hotkey", {
+            "pid": before["pid"], "window_id": before["editor_window_id"],
+            "keys": [core.PRIMARY_MOD, "z"], "delivery_mode": "foreground",
+        })
+        if result.get("code") or result.get("refusal") or result.get("ok") is False:
+            raise TimelineSafetyError(message + " Undo was refused; inspect the active draft.")
+        time.sleep(0.35)
+        restored = _detect_editor_draft_identity()
+    except core.FocusYieldedError as exc:
+        raise TimelineSafetyError(message + " Focus was yielded; no further input sent.") from exc
+    except TimelineSafetyError:
+        raise
+    except Exception as exc:
+        raise TimelineSafetyError(message + " Could not verify Undo; inspect the active draft.") from exc
+    if any(restored.get(k) != before.get(k) for k in ("pid", "editor_window_id", "draft_name", "total_tc", "timeline_clips")):
+        raise TimelineSafetyError(message + " Undo did not verify restoration; inspect the active draft.")
+    raise TimelineSafetyError(message + " Undo restored the previous timeline; operation stopped.")
+
+
 def _seek_timeline(
     pid: int,
     ed_win: dict[str, Any],
@@ -380,6 +450,30 @@ def _seek_timeline(
     if ruler_y >= min_clip_y - 4.0:
         ruler_y = max(bounds["y"] + bounds["height"] * 0.56, min_clip_y - 18.0)
 
+    if not (bounds["y"] <= ruler_y < min_clip_y - 4.0):
+        raise TimelineSafetyError("Could not locate a safe ruler position above the timeline clips.")
+    if not prog.get("total_tc"):
+        raise TimelineSafetyError("Could not read timeline duration before seeking; no ruler click sent.")
+    _clear_clip_selection(pid, ed_win)
+
+    def _click_ruler(x: float) -> dict[str, Any]:
+        before = _detect_editor_draft_identity(pid, ed_win)
+        if not before.get("total_tc"):
+            raise TimelineSafetyError("Could not verify timeline duration before ruler click.")
+        try:
+            click_frame_center(pid, ed_win, {"x": x - 3.0, "y": ruler_y - 6.0, "w": 6.0, "h": 12.0}, delivery_mode="background")
+        except core.FocusYieldedError:
+            raise
+        except UIError as exc:
+            raise TimelineSafetyError("Ruler click could not be verified; stopped.") from exc
+        time.sleep(0.45)
+        try:
+            after = _detect_editor_draft_identity(pid, ed_win)
+        except Exception as exc:
+            raise TimelineSafetyError("Could not verify timeline after ruler click; stopped.") from exc
+        _verify_timeline_length(before, after, fps=fps, undo_once=True)
+        return _read_timeline_progress(pid, ed_win, fps=fps)
+
     # Mode A: seek directly to a named clip's start/end edge (+ optional offset_sec)
     matched_clip = None
     if clip_filter:
@@ -392,9 +486,7 @@ def _seek_timeline(
         if offset_sec != 0.0 and total_sec and total_sec > 0:
             edge_x += (offset_sec / total_sec) * span_px
         edge_x = max(x_left, min(x_right, edge_x))
-        click_frame_center(pid, ed_win, {"x": edge_x - 3.0, "y": ruler_y - 6.0, "w": 6.0, "h": 12.0}, delivery_mode="background")
-        time.sleep(0.45)
-        after = _read_timeline_progress(pid, ed_win, fps=fps)
+        after = _click_ruler(edge_x)
         if after["current_sec"] is None:
             raise UIError(f"Seek to clip {matched_clip!r} ({edge}) could not be verified (currentProgress unavailable).")
         return {
@@ -424,9 +516,7 @@ def _seek_timeline(
     for attempt in range(3):
         attempts = attempt + 1
         click_x = max(x_left, min(x_right, est_x))
-        click_frame_center(pid, ed_win, {"x": click_x - 3.0, "y": ruler_y - 6.0, "w": 6.0, "h": 12.0}, delivery_mode="background")
-        time.sleep(0.45)
-        after = _read_timeline_progress(pid, ed_win, fps=fps)
+        after = _click_ruler(click_x)
         got_sec = after["current_sec"]
         got_tc = after["current_tc"]
         if got_sec is None:

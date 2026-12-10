@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -40,6 +41,7 @@ from .core import (
     list_jianying_windows,
 )
 from .timeline import (
+    _clear_clip_selection,
     _parse_timecode_sec,
     _require_editor_window,
     _seek_timeline,
@@ -323,6 +325,20 @@ def _resolve_checkbox_click_candidates(
             raw_x.append(fallback_x)
     return [(x, 0.0) for x in raw_x], aligned_x_off
 
+@contextmanager
+def _inspector_selection(pid: int, ed_win: dict[str, Any]):
+    try:
+        yield
+    except core.FocusYieldedError:
+        # Do not send anything after the user takes back control.
+        raise
+    except Exception:
+        _clear_clip_selection(pid, ed_win)
+        raise
+    else:
+        _clear_clip_selection(pid, ed_win)
+
+
 def _toggle_right_panel_group(
     *,
     draft_name: str | None,
@@ -339,6 +355,17 @@ def _toggle_right_panel_group(
     desired_state: str = "on",
 ) -> dict[str, Any]:
     pid, ed_win = _require_editor_window(draft_name, wait_sec=wait_sec)
+    with _inspector_selection(pid, ed_win):
+        return _apply_panel_group(
+            pid, ed_win, clip_filter, clip_index, sub_tab, group_name,
+            selector_name, option_label, panel_key, clips_csv, exclude_csv, desired_state,
+        )
+
+def _apply_panel_group(
+    pid: int, ed_win: dict[str, Any], clip_filter: str | None, clip_index: int,
+    sub_tab: str, group_name: str, selector_name: str | None, option_label: str | None,
+    panel_key: str, clips_csv: str | None, exclude_csv: str | None, desired_state: str,
+) -> dict[str, Any]:
     wid = ed_win["window_id"]
 
     selected = _select_video_clips(
@@ -702,6 +729,11 @@ def _select_right_main_panel(pid: int, ed_win: dict[str, Any], panel_key: str) -
 
 def cmd_set_param(args: argparse.Namespace) -> int:
     pid, ed_win = _require_editor_window(args.draft, wait_sec=args.wait)
+    with _inspector_selection(pid, ed_win):
+        result = _apply_param(pid, ed_win, args)
+    return _emit(result)
+
+def _apply_param(pid: int, ed_win: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     wid = ed_win["window_id"]
     bounds = ed_win["bounds"]
     right_x = bounds["x"] + bounds["width"] - 380
@@ -882,24 +914,22 @@ def cmd_set_param(args: argparse.Namespace) -> int:
     finally:
         _pbcopy(saved_clip)
 
-    return _emit(
-        {
-            "ok": True,
-            "pid": pid,
-            "editor_window_id": wid,
-            "clip": chosen["label"],
-            "clips": [c["label"] for c in selected],
-            "clip_count": len(selected),
-            "panel": panel_used,
-            "tab": args.tab,
-            "target_control": matched_label,
-            "mode": "foreground_paste_verified" if args.verify else "foreground_paste_safe",
-            "before": before_val,
-            "requested": clean_val,
-            "after": after_val,
-            "verified": verified if args.verify else None,
-        }
-    )
+    return {
+        "ok": True,
+        "pid": pid,
+        "editor_window_id": wid,
+        "clip": chosen["label"],
+        "clips": [c["label"] for c in selected],
+        "clip_count": len(selected),
+        "panel": panel_used,
+        "tab": args.tab,
+        "target_control": matched_label,
+        "mode": "foreground_paste_verified" if args.verify else "foreground_paste_safe",
+        "before": before_val,
+        "requested": clean_val,
+        "after": after_val,
+        "verified": verified if args.verify else None,
+    }
 
 def cmd_toggle_panel(args: argparse.Namespace) -> int:
     res = _toggle_right_panel_group(

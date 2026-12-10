@@ -289,7 +289,7 @@ DEFAULT_RUBRIC_JSON = r"""{
       "group": "aesthetics",
       "label_zh": "片头钩子潜力",
       "type": "score",
-      "instructions": "How effective would this clip be in the first 3 seconds of a video to immediately grab viewer attention?",
+      "instructions": "How effective would this clip be in the first 3 seconds of a video to immediately grab viewer attention? Consider expressive positive human moments, clean composition, and whether legible opening text could be placed in an uncluttered area with stable contrast.",
       "criteria": [
         "1 - None: confusing, boring, or technically flawed; never use as opening",
         "2 - Weak: ordinary filler shot with low stopping power",
@@ -399,6 +399,21 @@ DEFAULT_RUBRIC_JSON = r"""{
         "has_obstruction_flaw": 22,
         "speech_has_ng": 0,
         "has_privacy_leak": 10
+      }
+    },
+    "opening_hook": {
+      "name_zh": "开场钩子 / 前三镜",
+      "description": "优先动态、正向人物情绪与干净构图；兼顾片头标题留白及对比度。",
+      "weights": {
+        "action_energy": 38, "hook_potential": 33, "visual_aesthetics": 19, "overall_usability": 10
+      },
+      "bonuses": {
+        "camera_motion": { "smooth_move": 5, "static": 0, "handheld_rough": -7 },
+        "subject_role": { "single_person": 5, "group_people": 5, "object_detail": -3, "text_signage": -5, "unusable_misc": -15 }
+      },
+      "penalties": {
+        "is_out_of_focus": 35, "is_shaky": 30, "bad_exposure": 30,
+        "is_accidental_dead": 50, "has_obstruction_flaw": 28, "has_privacy_leak": 20
       }
     },
     "event_recap": {
@@ -929,12 +944,18 @@ function scoreItem(item) {
     if (a && a.type === 'choice' && cmap[a.choice] !== undefined) bonusTotal += Number(cmap[a.choice]);
   }
 
+  const role = (ans.subject_role || {}).choice || '';
+  const tags = (item.tags || []).join(' ');
+  const detailPreset = ['qc_cleanup', 'broll_clean'].includes(activePreset) && role !== 'unusable_misc';
+  const screen = detailPreset && (role === 'text_signage' || /屏幕|screen/i.test(tags));
+  const detail = detailPreset && (screen || role === 'object_detail' || /静物|细节特写|教材|书本|手作|屏幕|book|textbook|handcraft|screen/i.test(tags));
   let penaltyTotal = 0;
   for (const [qid, pw] of Object.entries(workingPenalties)) {
-    const pwf = Number(pw);
+    const pwf = Number(pw) * (detail && qid === 'is_accidental_dead' ? 0.2 : 1);
     if (pwf <= 0 || !ans[qid]) continue;
     const prob = Number(ans[qid].noul || 0);
-    if (prob >= 0.25) penaltyTotal += pwf * ((prob - 0.25) / 0.75);
+    const onset = screen && qid === 'bad_exposure' ? 0.40 : 0.25;
+    if (prob > onset) penaltyTotal += pwf * ((prob - onset) / (1 - onset));
   }
 
   const durRules = RUBRIC.duration_rules || {};
@@ -955,6 +976,12 @@ function scoreItem(item) {
   }
 
   const th = RUBRIC.tier_thresholds || { S: 74, A: 58, B: 42, C: 26 };
+  const limits = {is_accidental_dead: .66, is_out_of_focus: .60, is_shaky: .65,
+                  bad_exposure: .70, has_obstruction_flaw: .65, has_privacy_leak: .55};
+  const detailReview = !vetoReasons.length && detail && finalScore < th.C && dur >= 2 &&
+    Number((ans.visual_aesthetics || {}).score_1_5 || 0) >= 2.4 &&
+    Object.entries(limits).every(([q, limit]) => ans[q] && Number(ans[q].noul ?? 1) < limit);
+  if (detailReview) finalScore = th.C;
   let tier = 'D';
   if (vetoReasons.length) { tier = 'D'; finalScore = Math.min(finalScore, 24.0); }
   else if (finalScore >= th.S) tier = 'S';
@@ -962,7 +989,7 @@ function scoreItem(item) {
   else if (finalScore >= th.B) tier = 'B';
   else if (finalScore >= th.C) tier = 'C';
 
-  return { score_100: finalScore, tier, baseScore, bonusTotal, penaltyTotal, vetoReasons };
+  return { score_100: finalScore, tier, baseScore, bonusTotal, penaltyTotal, vetoReasons, detailReview };
 }
 
 function choiceLabel(item, qid) {
@@ -1099,7 +1126,7 @@ function buildDetailRowsHtml(item) {
   }).join('');
 }
 
-function buildBadgesHtml(item) {
+function buildBadgesHtml(item, sc) {
   const ans = item.answers || {};
   const warns = [], goods = [];
   for (const [k, label] of [['is_out_of_focus','虚焦'],['is_shaky','抖动'],['bad_exposure','曝光差'],['has_obstruction_flaw','遮挡/穿帮'],['speech_has_ng','口播NG'],['has_privacy_leak','隐私露出']]) {
@@ -1112,6 +1139,8 @@ function buildBadgesHtml(item) {
   }
   return `
     <span class="tag">${choiceLabel(item, 'subject_role')}</span>
+    ${sc.detailReview ? '<span class="tag">静物保留复看</span>' : ''}
+    ${item.can_slowmo ? '<span class="tag">可升格</span>' : ''}
     <span class="tag">${choiceLabel(item, 'shot_scale')}</span>
     <span class="tag">${choiceLabel(item, 'camera_motion')}</span>
     <span class="tag">${choiceLabel(item, 'lighting_env')}</span>
@@ -1132,7 +1161,7 @@ function openPlayerAt(idx, list) {
   tierEl.className = `tier-badge tier-${sc.tier}`;
   tierEl.textContent = `${sc.tier} · ${sc.score_100.toFixed(1)}`;
   document.getElementById('modalTitle').textContent = `${item.file}${item.segment_label ? ' [' + item.segment_label + ']' : ''} (${item.duration_sec}s · ${item.size_mb}MB)`;
-  document.getElementById('modalTags').innerHTML = buildBadgesHtml(item);
+  document.getElementById('modalTags').innerHTML = buildBadgesHtml(item, sc);
   document.getElementById('modalMiniBars').innerHTML = `
     <div class="mini-metric">质感<b>${(ans.visual_aesthetics||{}).score_1_5||'-'}</b></div>
     <div class="mini-metric">张力<b>${(ans.action_energy||{}).score_1_5||'-'}</b></div>
@@ -1226,7 +1255,7 @@ function renderAll() {
           <span>${item.file}</span>
           <span style="color:var(--muted);font-weight:400;font-size:11px;white-space:nowrap;">${item.size_mb}MB</span>
         </div>
-        <div class="tags">${buildBadgesHtml(item)}</div>
+        <div class="tags">${buildBadgesHtml(item, sc)}</div>
         <div class="mini-bars">
           <div class="mini-metric">质感<b>${(ans.visual_aesthetics||{}).score_1_5||'-'}</b></div>
           <div class="mini-metric">张力<b>${(ans.action_energy||{}).score_1_5||'-'}</b></div>
@@ -1477,6 +1506,29 @@ def find_binary(name: str) -> str:
     raise RuntimeError(f"Required media binary '{name}' not found in PATH.")
 
 
+def _fps_value(value: Any) -> float:
+    try:
+        parts = str(value).split("/", 1)
+        rate = float(parts[0]) / float(parts[1]) if len(parts) == 2 else float(parts[0])
+        return rate if math.isfinite(rate) and rate > 0 else 0.0
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def slowmo_hint(src_fps: Any, timeline_fps: Any = 30) -> dict[str, Any]:
+    rate = _fps_value(src_fps)
+    target = _fps_value(timeline_fps)
+    # 29.97 is the NTSC equivalent of a 30fps timeline.
+    eligible = rate >= 48 and (abs(target - 25) < 0.05 or abs(target - 30) < 0.05)
+    return {
+        "src_fps": round(rate, 3) or None,
+        "timeline_fps": target,
+        "can_slowmo": eligible,
+        # Leave enough source frames to avoid frame repeats at 30fps.
+        "suggested_slowmo_speed": math.ceil(max(0.60, target / rate) * 1000) / 1000 if eligible else None,
+    }
+
+
 def probe_video_meta(path: Path, ffprobe_bin: str) -> dict[str, Any]:
     try:
         out = subprocess.check_output(
@@ -1487,7 +1539,7 @@ def probe_video_meta(path: Path, ffprobe_bin: str) -> dict[str, Any]:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height:format=duration",
+                "stream=width,height,avg_frame_rate,r_frame_rate:format=duration",
                 "-of",
                 "json",
                 str(path),
@@ -1502,6 +1554,7 @@ def probe_video_meta(path: Path, ffprobe_bin: str) -> dict[str, Any]:
             "duration_sec": round(dur, 2),
             "width": int(st.get("width", 0) or 0),
             "height": int(st.get("height", 0) or 0),
+            "src_fps": _fps_value(st.get("avg_frame_rate")) or _fps_value(st.get("r_frame_rate")),
             "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
         }
     except Exception:
@@ -1509,6 +1562,7 @@ def probe_video_meta(path: Path, ffprobe_bin: str) -> dict[str, Any]:
             "duration_sec": 0.0,
             "width": 0,
             "height": 0,
+            "src_fps": 0.0,
             "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
         }
 
@@ -1542,6 +1596,10 @@ def build_catalog_updates(
         if auto_exclude_d and tier == "D":
             u["exclude"] = True
             u["exclude_reason"] = "; ".join(best_sc["veto_reasons"] or [f"decision_tier_D({best_sc['score_100']})"])
+        if best_it.get("can_slowmo"):
+            u["tags"].append("可升格")
+        if best_sc["detail_review"]:
+            u["tags"].append("静物保留复看")
         updates.append(u)
     return updates
 
@@ -1661,6 +1719,27 @@ def normalize_rest_answers(raw_answers: dict[str, Any], questions_meta: dict[str
     return out
 
 
+DETAIL_TAG_PATTERN = r"静物|细节特写|教材|书本|手作|屏幕|book|textbook|handcraft|screen"
+
+
+def _intentional_detail(item: dict[str, Any], answers: dict[str, Any], preset_name: str) -> tuple[bool, bool]:
+    if preset_name not in ("qc_cleanup", "broll_clean"):
+        return False, False
+    role = (answers.get("subject_role") or {}).get("choice", "")
+    tags = " ".join(str(t) for t in (item.get("tags") or []))
+    screen = role == "text_signage" or bool(re.search(r"屏幕|screen", tags, re.I))
+    detail = role == "object_detail" or screen or bool(re.search(DETAIL_TAG_PATTERN, tags, re.I))
+    return detail and role != "unusable_misc", screen and role != "unusable_misc"
+
+
+def _detail_needs_review(answers: dict[str, Any], duration: float) -> bool:
+    # Retain plausible low-motion inserts as C/manual review, but never rescue serious technical defects.
+    limits = {"is_accidental_dead": .66, "is_out_of_focus": .60, "is_shaky": .65,
+              "bad_exposure": .70, "has_obstruction_flaw": .65, "has_privacy_leak": .55}
+    return (duration >= 2 and float((answers.get("visual_aesthetics") or {}).get("score_1_5", 0)) >= 2.4
+            and all(q in answers and float(answers[q].get("noul", 1)) < limit for q, limit in limits.items()))
+
+
 def compute_preset_score(item: dict[str, Any], rubric: dict[str, Any], preset_name: str) -> dict[str, Any]:
     """Deterministic v1.1 local scoring (stretched score range + duration rules + hard veto)."""
     preset = rubric["presets"][preset_name]
@@ -1693,14 +1772,18 @@ def compute_preset_score(item: dict[str, Any], rubric: dict[str, Any], preset_na
         if ans and ans["type"] == "choice":
             bonus_total += float(cmap.get(ans["choice"], 0.0))
 
+    detail, screen = _intentional_detail(item, answers, preset_name)
     penalty_total = 0.0
     for qid, pw in penalties.items():
         pwf = float(pw)
         if pwf <= 0 or qid not in answers:
             continue
         prob = float(answers[qid].get("noul", 0.0))
-        if prob >= 0.25:
-            penalty_total += pwf * ((prob - 0.25) / 0.75)
+        onset = 0.40 if screen and qid == "bad_exposure" else 0.25
+        if detail and qid == "is_accidental_dead":
+            pwf *= 0.2
+        if prob > onset:
+            penalty_total += pwf * ((prob - onset) / (1 - onset))
 
     dur_rules = rubric.get("duration_rules") or {}
     dur = float(item.get("duration_sec") or 0.0)
@@ -1718,6 +1801,9 @@ def compute_preset_score(item: dict[str, Any], rubric: dict[str, Any], preset_na
             label = rubric["questions"].get(qid, {}).get("label_zh", qid)
             veto_reasons.append(f"{label}({ans['noul']:.2f})")
 
+    review_detail = not veto_reasons and detail and final_score < thresholds["C"] and _detail_needs_review(answers, dur)
+    if review_detail:
+        final_score = thresholds["C"]
     if veto_reasons:
         tier = "D"
         final_score = min(final_score, 24.0)
@@ -1740,6 +1826,7 @@ def compute_preset_score(item: dict[str, Any], rubric: dict[str, Any], preset_na
         "bonus": round(bonus_total, 1),
         "penalty": round(penalty_total, 1),
         "veto_reasons": veto_reasons,
+        "detail_review": review_detail,
     }
 
 
@@ -2110,6 +2197,8 @@ def evaluate_task(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "est_cost_usd": est_cost,
+        **slowmo_hint(task.get("src_fps"), task.get("timeline_fps", 30)),
+        "tags": task.get("tags") or [],
         "answers": normalize_rest_answers(resp.get("answers") or {}, rubric["questions"]),
     }
 
@@ -2118,6 +2207,8 @@ def expand_catalog_tasks(
     clips: list[dict[str, Any]],
     segment_over: float = 180.0,
     segment_sec: float = 45.0,
+    timeline_fps: float = 30,
+    ffprobe_bin: str | None = None,
 ) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     for c in clips:
@@ -2125,6 +2216,10 @@ def expand_catalog_tasks(
         if not p.exists():
             continue
         dur = float(c.get("duration_sec") or 0.0)
+        src_fps = _fps_value(c.get("fps")) or _fps_value(c.get("src_fps"))
+        if not src_fps and ffprobe_bin:
+            src_fps = probe_video_meta(p, ffprobe_bin)["src_fps"]
+        extra = {"src_fps": src_fps, "timeline_fps": timeline_fps, "tags": c.get("tags") or []}
         size_mb = round(p.stat().st_size / (1024 * 1024), 2)
         rel = f"{c.get('folder')}/{c.get('file')}" if c.get("folder") else c.get("file", p.name)
         cid = c.get("id", "")
@@ -2140,6 +2235,7 @@ def expand_catalog_tasks(
                     {
                         "clip_id": f"{cid}#{seg_label}" if cid else f"{rel}#{seg_label}",
                         "catalog_id": cid,
+                        **extra,
                         "rel_path": rel,
                         "abs_path": str(p),
                         "segment_label": seg_label,
@@ -2156,6 +2252,7 @@ def expand_catalog_tasks(
                 {
                     "clip_id": cid or rel,
                     "catalog_id": cid,
+                    **extra,
                     "rel_path": rel,
                     "abs_path": str(p),
                     "segment_label": "",
@@ -2235,6 +2332,10 @@ def export_artifacts(
                 "p_establishing": noul_p("has_establishing_info"),
                 "p_privacy": noul_p("has_privacy_leak"),
                 "veto_reasons": " | ".join(sc["veto_reasons"]),
+                "detail_review": sc["detail_review"],
+                "src_fps": it.get("src_fps"),
+                "can_slowmo": it.get("can_slowmo", False),
+                "suggested_slowmo_speed": it.get("suggested_slowmo_speed"),
                 "input_tokens": it["input_tokens"],
                 "est_cost_usd": it["est_cost_usd"],
                 "abs_path": it["abs_path"],
@@ -2308,7 +2409,8 @@ def apply_decisions_to_catalog(
                 reasons = best_sc["veto_reasons"] or [f"decision_tier_D({best_sc['score_100']})"]
                 c["exclude_reason"] = "; ".join(reasons)
                 auto_excluded += 1
-        elif overwrite_manual and tier != "D" and str(c.get("exclude_reason", "")).startswith("decision_tier_D"):
+        elif ((overwrite_manual or (auto_exclude_d and best_sc["detail_review"])) and tier != "D"
+              and str(c.get("exclude_reason", "")).startswith("decision_tier_D(")):
             c["exclude"] = False
             c["exclude_reason"] = ""
 
@@ -2334,6 +2436,8 @@ def apply_decisions_to_catalog(
             "hook_1_5": (ans.get("hook_potential") or {}).get("score_1_5"),
             "usability_1_5": (ans.get("overall_usability") or {}).get("score_1_5"),
             "best_segments": best_segments,
+            "detail_review": best_sc["detail_review"],
+            **slowmo_hint(best_item.get("src_fps") or c.get("fps"), best_item.get("timeline_fps", 30)),
         }
 
     return {
@@ -2364,7 +2468,8 @@ def screen_catalog_clips(
     clips = list(catalog.get("clips") or [])
     if limit > 0:
         clips = clips[:limit]
-    tasks = expand_catalog_tasks(clips, segment_over=segment_over, segment_sec=segment_sec)
+    tasks = expand_catalog_tasks(clips, segment_over=segment_over, segment_sec=segment_sec,
+                                 timeline_fps=catalog.get("timeline_fps", 30), ffprobe_bin=ffprobe_bin)
     if not tasks:
         return {"ok": False, "error": "No existing video clips to screen."}
 
@@ -2383,7 +2488,11 @@ def screen_catalog_clips(
             pass
 
     to_run = [t for t in tasks if t["clip_id"] not in existing]
-    items: list[dict[str, Any]] = [existing[t["clip_id"]] for t in tasks if t["clip_id"] in existing]
+    items: list[dict[str, Any]] = [
+        {**existing[t["clip_id"]], **slowmo_hint(t.get("src_fps"), t.get("timeline_fps", 30)),
+         "tags": t.get("tags") or existing[t["clip_id"]].get("tags") or []}
+        for t in tasks if t["clip_id"] in existing
+    ]
     errors: list[dict[str, str]] = []
     api_questions = build_api_questions(rubric)
 
@@ -2440,44 +2549,74 @@ def screen_catalog_clips(
     }
 
 
+def _path_token(path: str) -> str:
+    return os.path.normpath(path.replace("\\", "/")).replace("\\", "/").casefold()
+
+
 def _extract_selected_paths_from_draft(draft_or_plan: Path) -> set[str]:
-    """Extract normalized file paths & basenames actually used on timeline in plan.json or draft_content.json."""
+    """Resolve only timeline-selected video paths, including declarative plan aliases."""
     data = json.loads(draft_or_plan.read_text(encoding="utf-8-sig"))
     picked: set[str] = set()
 
-    def _add(p_str: str) -> None:
+    def _add(p_str: str, root: Path | None = None) -> None:
         if not p_str or p_str == "TODO_FILL_GAP":
             return
-        picked.add(Path(p_str).name.lower())
-        try:
-            picked.add(str(Path(p_str).expanduser().resolve()).lower())
-        except Exception:
-            picked.add(p_str.lower())
+        if root is not None and not (Path(p_str).expanduser().is_absolute() or re.match(r"^[A-Za-z]:[/\\\\]", p_str)):
+            p_str = str(root / p_str)
+        picked.add(_path_token(p_str))
 
-    # Case 1: jianying-auto declarative plan.json
     if isinstance(data.get("tracks"), list) and "materials" not in data:
+        media = data.get("media") or {}
+        root = Path(data["media_root"]).expanduser() if data.get("media_root") else None
+        if root is not None and not root.is_absolute():
+            root = draft_or_plan.parent / root
         for tr in data["tracks"]:
-            if tr.get("type") == "video":
+            if str(tr.get("type") or "").lower() == "video":
                 for seg in tr.get("segments") or []:
-                    _add(str(seg.get("src") or ""))
+                    src = str(seg.get("src") or "")
+                    _add(str(media.get(src, src)), root)
         return picked
 
-    # Case 2: JianYing draft_content.json (only count materials actually referenced by video track segments)
-    used_mids: set[str] = set()
-    for tr in data.get("tracks") or []:
-        if tr.get("type") == "video":
-            for seg in tr.get("segments") or []:
-                mid = seg.get("material_id")
-                if mid:
-                    used_mids.add(str(mid))
-    videos = (data.get("materials") or {}).get("videos") or []
-    for v in videos:
-        vid = str(v.get("id") or "")
-        if not used_mids or vid in used_mids:
-            _add(str(v.get("path") or ""))
-            if v.get("material_name"):
-                picked.add(str(v["material_name"]).lower())
+    used_mids = {str(seg["material_id"]) for tr in (data.get("tracks") or [])
+                 if tr.get("type") == "video" for seg in (tr.get("segments") or []) if seg.get("material_id")}
+    for v in (data.get("materials") or {}).get("videos") or []:
+        if str(v.get("id") or "") in used_mids:
+            _add(str(v.get("path") or v.get("material_name") or ""))
     return picked
+
+
+def _resolve_calibration_sources(
+    selected: set[str], items: list[dict[str, Any]], proxy_suffix: str | None = None
+) -> tuple[set[str], dict[str, int]]:
+    paths = {_path_token(str(it.get("abs_path") or it.get("file") or "")) for it in items}
+    by_name: dict[str, set[str]] = {}
+    by_stem: dict[str, set[str]] = {}
+    for path in paths:
+        base = Path(path)
+        by_name.setdefault(base.name, set()).add(path)
+        by_stem.setdefault(base.stem, set()).add(path)
+    used: set[str] = set()
+    counts = {"exact": 0, "unique_name": 0, "proxy_suffix": 0, "unmatched": 0, "ambiguous": 0}
+    for target in sorted(selected):
+        if target in paths:
+            used.add(target)
+            counts["exact"] += 1
+            continue
+        base = Path(target)
+        # A bare name (or a relative plan path) can use a unique basename; never mix
+        # two same-named sources. Absolute mismatches require proxy provenance.
+        windows_absolute = bool(re.match(r"^[a-z]:/", target))
+        candidates = by_name.get(base.name, set()) if not base.is_absolute() and not windows_absolute else set()
+        kind = "unique_name"
+        if not candidates and proxy_suffix and base.stem.endswith(proxy_suffix):
+            candidates = by_stem.get(base.stem[:-len(proxy_suffix)], set())
+            kind = "proxy_suffix"
+        if len(candidates) == 1:
+            used.update(candidates)
+            counts[kind] += 1
+        else:
+            counts["ambiguous" if candidates else "unmatched"] += 1
+    return used, counts
 
 
 def calibrate_preset_from_draft(
@@ -2485,19 +2624,22 @@ def calibrate_preset_from_draft(
     draft_or_plan_path: Path,
     preset_key: str = "personal_calibrated",
     preset_name_zh: str = "个人历史成片校准预设",
+    proxy_suffix: str | None = None,
 ) -> dict[str, Any]:
     """Derive personalized rubric weights by comparing clips used in a finished draft vs unused pool."""
     raw = json.loads(raw_decisions_path.read_text(encoding="utf-8-sig"))
     rubric = raw["rubric"]
     items: list[dict[str, Any]] = raw.get("items") or []
-    picked_keys = _extract_selected_paths_from_draft(draft_or_plan_path)
+    picked_keys, source_matches = _resolve_calibration_sources(
+        _extract_selected_paths_from_draft(draft_or_plan_path), items,
+        proxy_suffix.casefold() if proxy_suffix else None,
+    )
 
     pos_items: list[dict[str, Any]] = []
     neg_items: list[dict[str, Any]] = []
     for it in items:
-        abs_l = str(Path(it["abs_path"]).resolve()).lower() if it.get("abs_path") else ""
-        base_l = Path(it.get("file", "")).name.lower()
-        if (abs_l and abs_l in picked_keys) or (base_l and base_l in picked_keys):
+        source = _path_token(str(it.get("abs_path") or it.get("file") or ""))
+        if source in picked_keys:
             pos_items.append(it)
         else:
             neg_items.append(it)
@@ -2508,6 +2650,7 @@ def calibrate_preset_from_draft(
             "error": f"Need both selected ({len(pos_items)}) and unselected ({len(neg_items)}) clips to calibrate.",
             "positive_count": len(pos_items),
             "negative_count": len(neg_items),
+            "source_matches": source_matches,
         }
 
     pos_dims = [
@@ -2611,6 +2754,7 @@ def calibrate_preset_from_draft(
         "positive_count": len(pos_items),
         "negative_count": len(neg_items),
         "preset_key": preset_key,
+        "source_matches": source_matches,
         "preset": preset_obj,
         "diagnostics": diagnostics,
     }
@@ -2658,12 +2802,14 @@ def _expand_dir_tasks(
     ffprobe_bin: str,
     segment_over: float,
     segment_sec: float,
+    timeline_fps: float = 30,
 ) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     for p in files:
         rel = str(p.relative_to(root))
         meta = probe_video_meta(p, ffprobe_bin)
         dur = meta["duration_sec"]
+        extra = {"src_fps": meta["src_fps"], "timeline_fps": timeline_fps}
         if segment_over > 0 and dur > segment_over:
             n_segs = max(1, math.ceil(dur / segment_sec))
             for i in range(n_segs):
@@ -2676,6 +2822,7 @@ def _expand_dir_tasks(
                     {
                         "clip_id": f"{rel}#{seg_label}",
                         "catalog_id": "",
+                        **extra,
                         "rel_path": rel,
                         "abs_path": str(p),
                         "segment_label": seg_label,
@@ -2692,6 +2839,7 @@ def _expand_dir_tasks(
                 {
                     "clip_id": rel,
                     "catalog_id": "",
+                    **extra,
                     "rel_path": rel,
                     "abs_path": str(p),
                     "segment_label": "",
@@ -2740,7 +2888,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
         clips = list(catalog.get("clips") or [])
         if args.limit and args.limit > 0:
             clips = clips[: args.limit]
-        tasks = expand_catalog_tasks(clips, segment_over=eff_seg_over, segment_sec=eff_seg_sec)
+        tasks = expand_catalog_tasks(clips, segment_over=eff_seg_over, segment_sec=eff_seg_sec,
+                                     timeline_fps=args.timeline_fps, ffprobe_bin=ffprobe_bin)
         source_label = ", ".join(catalog.get("sources") or [str(cat_path)])
         out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (cat_path.parent / "decision_screen")
     elif args.dir:
@@ -2750,7 +2899,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
             return 2
         limit = None if not args.limit else args.limit
         files = _collect_dir_videos(root, limit, args.sample_balanced, args.files)
-        tasks = _expand_dir_tasks(root, files, ffprobe_bin, eff_seg_over, eff_seg_sec)
+        tasks = _expand_dir_tasks(root, files, ffprobe_bin, eff_seg_over, eff_seg_sec, args.timeline_fps)
         source_label = str(root)
         out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (Path.cwd() / "decision_screen" / root.name)
     else:
@@ -2776,7 +2925,11 @@ def cmd_screen(args: argparse.Namespace) -> int:
             pass
 
     to_run = [t for t in tasks if t["clip_id"] not in existing]
-    items: list[dict[str, Any]] = [existing[t["clip_id"]] for t in tasks if t["clip_id"] in existing]
+    items: list[dict[str, Any]] = [
+        {**existing[t["clip_id"]], **slowmo_hint(t.get("src_fps"), t.get("timeline_fps", 30)),
+         "tags": t.get("tags") or existing[t["clip_id"]].get("tags") or []}
+        for t in tasks if t["clip_id"] in existing
+    ]
     errors: list[dict[str, str]] = []
     api_questions = build_api_questions(rubric)
 
@@ -2866,6 +3019,16 @@ def cmd_recompute(args: argparse.Namespace) -> int:
     raw_data = json.loads(raw_path.read_text(encoding="utf-8-sig"))
     items = raw_data.get("items") or []
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else raw_path.parent
+    ffprobe_bin = find_binary("ffprobe") if args.probe_source_fps else None
+    probe_cache: dict[str, float] = {}
+    for item in items:
+        rate = item.get("src_fps")
+        src = str(item.get("abs_path") or "")
+        if not _fps_value(rate) and ffprobe_bin and src and Path(src).is_file():
+            if src not in probe_cache:
+                probe_cache[src] = probe_video_meta(Path(src), ffprobe_bin)["src_fps"]
+            rate = probe_cache[src]
+        item.update(slowmo_hint(rate, args.timeline_fps if args.timeline_fps is not None else item.get("timeline_fps", 30)))
     raw_p, csv_p, html_p = export_artifacts(items, rubric, args.preset, out_dir, raw_data.get("source_dir", ""))
 
     out_info: dict[str, Any] = {
@@ -2878,6 +3041,23 @@ def cmd_recompute(args: argparse.Namespace) -> int:
         "ranking_csv": str(csv_p),
         "review_html": str(html_p),
     }
+    if args.preset == "opening_hook":
+        shortlist = []
+        seen = set()
+        ranked = sorted(((it, compute_preset_score(it, rubric, args.preset)) for it in items),
+                        key=lambda pair: (-pair[1]["score_100"], pair[0]["clip_id"]))
+        for it, sc in ranked:
+            key = it.get("abs_path") or it["file"]
+            if key in seen or sc["tier"] in ("C", "D"):
+                continue
+            shortlist.append({
+                **{key: it.get(key) for key in ("file", "start_sec", "end_sec", "duration_sec", "can_slowmo")},
+                "score_100": sc["score_100"],
+            })
+            seen.add(key)
+            if len(shortlist) == 3:
+                break
+        out_info["opening_shortlist"] = shortlist
     if args.emit_catalog_updates:
         updates = build_catalog_updates(items, rubric, args.preset, auto_exclude_d=not args.no_auto_exclude_d)
         up = Path(args.emit_catalog_updates).expanduser().resolve()
@@ -2904,6 +3084,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         draft_or_plan_path=draft_path,
         preset_key=args.preset_key,
         preset_name_zh=args.preset_name,
+        proxy_suffix=args.proxy_suffix,
     )
     if not res.get("ok"):
         print(json.dumps(res, ensure_ascii=False, indent=2), file=sys.stderr)
@@ -3014,7 +3195,11 @@ def create_webui_server(
                     pass
 
             to_run = [t for t in tasks if t["clip_id"] not in existing]
-            items = [existing[t["clip_id"]] for t in tasks if t["clip_id"] in existing]
+            items = [
+                {**existing[t["clip_id"]], **slowmo_hint(t.get("src_fps"), t.get("timeline_fps", 30)),
+                 "tags": t.get("tags") or existing[t["clip_id"]].get("tags") or []}
+                for t in tasks if t["clip_id"] in existing
+            ]
             with jobs_lock:
                 job["total"] = len(tasks)
                 job["done"] = len(items)
@@ -3295,6 +3480,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--rubric", help="Custom rubric.json path.")
     ps.add_argument("--addon", help="Optional topic add-on questions/presets JSON.")
     ps.add_argument("--preset", default="promo_hype", help="Weight preset name.")
+    ps.add_argument("--timeline-fps", type=float, default=30, help="Output timeline rate for source slow-motion hints (default 30).")
     ps.add_argument("--limit", type=int, default=0, help="Max clips (0 = all).")
     ps.add_argument("--sample-balanced", action="store_true", help="Interleave across subdirectories.")
     ps.add_argument("--segment-over", type=float, default=None, help="Auto-split clips > N sec (0 = disable; default 90 in lite, 180 otherwise).")
@@ -3318,6 +3504,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--preset", default="promo_hype", help="Target preset name.")
     pr.add_argument("--rubric", help="Custom rubric.json path.")
     pr.add_argument("--addon", help="Optional addon preset JSON.")
+    pr.add_argument("--timeline-fps", type=float, help="Override output timeline rate for slow-motion hints.")
+    pr.add_argument("--probe-source-fps", action="store_true", help="Read source headers locally to fill FPS missing from older caches.")
     pr.add_argument("--out-dir", help="Optional output directory.")
     pr.add_argument("--no-auto-exclude-d", action="store_true")
     pr.add_argument("--emit-catalog-updates", help="Optional path to write updates.json for jianying-auto annotate.")
@@ -3326,6 +3514,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc = sub.add_parser("calibrate", help="Calibrate personal rubric weights from a finished draft_content.json or plan.json.")
     pc.add_argument("--raw", required=True, help="Path to raw_decisions.json.")
     pc.add_argument("--draft", required=True, help="Path to JianYing draft_content.json or plan.json.")
+    pc.add_argument("--proxy-suffix", help="Explicit source provenance convention for renamed graded proxies, e.g. _v10. Match only a unique original clip stem.")
     pc.add_argument("--preset-key", default="personal_calibrated")
     pc.add_argument("--preset-name", default="个人历史成片校准预设")
     pc.add_argument("-o", "--output", help="Optional standalone addon preset JSON path.")

@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import unicodedata
 from typing import Any
 
 IS_WIN = sys.platform == "win32"
@@ -65,6 +66,27 @@ def visual_width(text: str) -> float:
         else:
             w += 1.0
     return round(w, 2)
+
+
+def check_cjk_punctuation_font(text: str, font: str, label: str, allow_tw_punct: bool = False) -> None:
+    """Block known TW/HK punctuation conventions for Han text unless explicitly chosen."""
+    if allow_tw_punct or not font:
+        return
+    if not any(0x3400 <= ord(ch) <= 0x9FFF or 0x20000 <= ord(ch) <= 0x323AF for ch in text):
+        return
+    name = unicodedata.normalize("NFKC", font).casefold().strip().removeprefix("fonttype.")
+    compact = re.sub(r"[^\w]+|_", "", name)
+    source_family = compact.startswith(("思源黑体", "思源黑體", "思源宋体", "思源宋體",
+                                        "sourcehansans", "sourcehanserif", "notosanscjk", "notoserifcjk"))
+    regional_source = source_family and bool(re.search(r"(tc|tw|hk)(?=$|[-_ .]|bold|heavy|medium|regular|light)", name))
+    regional_other = bool(re.search(r"(^|[-_ .])(tc|tw|hk)($|[-_ .])", name))
+    if (any(v in compact for v in ("台北黑体", "台北黑體", "臺北黑體", "taipeisans", "pingfangtc",
+                                   "pingfanghk", "蘋方繁", "微軟正黑體", "microsoftjhenghei"))
+            or regional_source or regional_other):
+        raise ValueError(
+            f"{label}: font {font!r} uses TW/HK centered punctuation. "
+            "Choose a mainland Simplified Chinese font, or explicitly pass --allow-tw-punct."
+        )
 
 
 def parse_srt_text(raw: str) -> list[dict[str, Any]]:

@@ -20,13 +20,16 @@ python scripts/build_from_plan.py --plan plan.json
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `draft_name` | string | Yes | Target folder name under JianYing draft root (`allow_replace=False` by default). |
+| `editorial_preset` | string | No | `documentary`, `government_interview`, or `education_feature`; opts into the interview guardrails below. |
 | `width`, `height`, `fps` | int | No | Defaults: `1920`, `1080`, `30`. |
 | `media_root` | string | No | Base directory prepended to relative paths in `media` / `segments[].src`. |
 | `media` | object | No | Alias dictionary `{"clipA": "subdir/clipA.mp4"}` referenced by segment `src`. |
 | `color_profiles` | object | No | Reusable native color presets: `{brightness, contrast, saturation, filter, filter_intensity}`. |
-| `text_styles` | object | No | Reusable text presets: `{font, size, bold, color, align, auto_wrapping, max_line_width, word_art, border, shadow, background, allow_background, anim_in, anim_out, anim_dur, anim_loop}`. |
+| `text_styles` | object | No | Reusable text presets: `{font, size, bold, color, align, auto_wrapping, max_line_width, word_art, border, shadow, background, allow_background, letter_spacing, optical_center_punct, anim_in, anim_out, anim_in_dur, anim_out_dur, anim_dur, anim_loop}`. |
 | `subtitles_srt` | string \| object | No | Optional `.srt` file auto-converted into a `text` track (`{"path": "sub.srt", "track": "Subtitles", "style": "subtitle", "pos": [0.0, -0.78]}`). |
 | `subtitle_rules` | object | No | Automatic glossary typo fixing + single-line anti-wrap engine (see below). |
+| `lower_third` | object \| array | No | Render an aligned transparent PNG card with name and role. |
+| `allow_tw_punct`, `allow_text_overlap` | boolean | No | Explicit exceptions for legacy regional punctuation or intentional text overlap. |
 | `leaders` / `leaders_file` | object \| string | No | Government/conference strict leader protocol order & verbatim title lock + auto lower-thirds (see below). |
 | `tracks` | array | Yes | Ordered tracks: `{"type": "video"\|"audio"\|"text", "name": "...", "segments": [...]}`. |
 
@@ -41,7 +44,8 @@ python scripts/build_from_plan.py --plan plan.json
   - `clip`: `{scale, scale_x, scale_y, tx, ty, rotation, alpha, flip_h, flip_v}`.
   - `color_profile`: key from `color_profiles`; inline `brightness` / `contrast` / `saturation` / `filter` / `filter_intensity` override the profile.
   - `zoom`: `[z0, z1]` shorthand for smooth start-to-end `uniform_scale` Ken Burns keyframes.
-  - `transition`: `"叠化"` or `{"name": "叠化", "duration": 0.25}` (auto-registered **before** `add_segment`).
+  - `transition`: `"叠化"` or `{"name": "叠化", "duration": 0.25}` (outgoing from this segment; auto-registered **before** `add_segment`).
+  - `hard_cut_tail`: boolean, default `false`. Set to `true` when no source frames past the cut may appear. The builder rejects an outgoing transition on that segment before writing a draft.
   - `effects` / `effect`: `VideoSceneEffectType` or `VideoCharacterEffectType` enum name(s).
   - `animations`: `{intro, outro, group}`.
   - `keyframes`: `[{"prop": "brightness", "time": 0.0, "value": 0.15}]` (any `KeyframeProperty`).
@@ -49,11 +53,39 @@ python scripts/build_from_plan.py --plan plan.json
   - `src`, `src_start`, `speed`, `volume` (default `1.0`), `fade_in`, `fade_out`, `clamp_to_source` (default `true`), `keyframes`.
 - **Text segment**:
   - `text`, `style` (preset name or inline dict), `pos` (`[tx, ty]`), `clip`, `keyframes`.
-  - **Native word-art (`word_art` / `effect_id`)**: prefer JianYing native 花字 over hand-assembled boxes. Discover cached IDs on macOS & Windows via `python scripts/draft_tools.py list-word-arts`, then set `"word_art": "<effect_id>"` (or `{"id": "<effect_id>", "name": "..."}`) in `text_styles` or on a segment. `build_from_plan.py` automatically injects `Cache/artistEffect/<id>/<hash>/effectStyle.json` (with resolved texture paths) and `materials.effects` (`type="text_effect"`) with transparent background (`background_alpha=0.0`).
+  - **Native word-art (`word_art` / `effect_id`)**: use JianYing native 花字 when the project style calls for it; do not default to it for documentary, government, or education interviews. Discover cached IDs on macOS & Windows via `python scripts/draft_tools.py list-word-arts`, then set `"word_art": "<effect_id>"` (or `{"id": "<effect_id>", "name": "..."}`) in `text_styles` or on a segment. `build_from_plan.py` automatically injects `Cache/artistEffect/<id>/<hash>/effectStyle.json` (with resolved texture paths) and `materials.effects` (`type="text_effect"`) with transparent background (`background_alpha=0.0`).
+  - **Centered titles**: A measured or estimated single-line title must fit the central 76% of the frame (12% margin on each side). Mark a custom title with `"role": "title"` or `"title_safe": true`; captions are not subject to the main-title width check. Do not add spaces to spread Chinese characters or pad `·` / `・`; use the integer native `letter_spacing` field.
+  - **Optical punctuation centering**: Set `"optical_center_punct": true` for a centered single line ending in `？`, `！`, `。` or `：`. It nudges right by about 0.25 em. Interview presets apply the adjustment automatically to an eligible line with no manual horizontal nudge. Set it to `false` to opt out.
+  - **Independent text animations**: Set `anim_in_dur` and `anim_out_dur` independently, in seconds or duration strings. An omitted side falls back to the old `anim_dur`.
   - **No default black/dark `background` box**: omit `background` by default; setting `background` without `"allow_background": true` emits a non-blocking guardrail warning.
-  - **BGM from JianYing music library**: inspect cached tracks across macOS & Windows via `python scripts/draft_tools.py list-music --probe` (or use `jianying_ui.py add-resource --tab 音频 --category 音乐库`).
+  - **BGM from JianYing music library**: audition fresh music for the project. Use `list-music` to identify the selected track, not to reuse an old cache file or guess by modification time.
   - Colors accept hex strings (`"#FFD54F"`), 0–1 RGB (`[1.0, 0.84, 0.31]`), or 0–255 RGB (`[255, 213, 79]`).
+  - Legacy Taiwan/Hong Kong fonts that center punctuation are blocked for Simplified Chinese captions unless `--allow-tw-punct` or `"allow_tw_punct": true` is intentional.
+  - Same-time overlapping text boxes block the build. For precise geometry, provide `"layout_bbox": [x, y, w, h]` in normalized top-left canvas coordinates. Use `allow_text_overlap` only for intentional overlap.
   - Non-whitelist fonts emit a commercial-license warning unless `"allow_commercial_font": true` is explicitly set.
+
+## Pixel-aligned interview nameplates
+
+Use a top-level `lower_third` object or an array of them:
+
+```json
+"lower_third": [
+  {"name": "王老师", "title": "荣县职教中心 教师", "topic_role": "获奖团队成员", "start": 12.08,
+   "duration": 4, "pos": [0.07, 0.72], "name_size": 48, "title_size": 29}
+]
+```
+
+`pos` is the normalized top-left position; the font sizes are canvas pixels. Set `font_path` to a licensed Simplified Chinese font if auto-discovery cannot find a suitable local font. The card is rendered as one transparent overlay, so moving it keeps the left rule, name, and title aligned. Keep the name/title strings in the plan so the card can be regenerated. `topic_role` is the verified link to the story, not a second job title. If the official release names no lead, use the same designation on every card (optionally set plan `shared_topic_role` to guard consistency). If a person’s role genuinely differs, record the official source in that person’s `topic_role_source` and for each differing label. The validator checks the declarations; it does not verify the underlying source.
+
+## Interview and documentary plans
+
+Set `editorial_preset` to `documentary`, `government_interview`, or `education_feature`. Start with a full-frame 16:9 canvas, no letterbox bars, no automatic black end card, and restrained typography. Mark interview clips with `"role": "interview"` and supporting cutaways with `"role": "broll"`.
+
+- When reframing the interview with crop, zoom, scaling or positioning, measure visible headroom **after** the transform. Supply `"headroom": 0.10` for 10% (minimum 8%); the builder checks this measurement, not a guessed face position.
+- For each marked interview answer, extract and inspect frames from the final 2.5 seconds (or the whole clip when shorter). Record `"tail_review": {"posture": "clean", "sample_offsets_sec": [9.60, 10.75, 11.90]}` for a 12-second clip, with offsets relative to its placed segment (not raw source time). Supply at least two distinct sampled offsets near both ends of that window. This records a human review; validation does not detect posture in pixels.
+- Prefer relevant classroom highlights over the answer tail, on a higher video track with `"role": "broll"` and `"volume": 0`; retain the interview audio (or tag its separate track segments `"role": "interview_voice"`). If you mark posture `needs_cover`, the tail must have continuous muted cover or you must trim and review again. For an intentionally on-camera clean ending, record `tail_review.keep_on_camera_reason`. For named answers, optionally set `answer_id` on the interview and matching `covers_answer` on its overlay to prevent accidentally counting the wrong shots.
+- Use approximately 1.4–2.6 seconds per B-roll shot as a starting point. An outlying duration is reported, not rewritten.
+- Explicit bars/cards can be represented by `"role": "letterbox"` / `"role": "black_end_card"`. The builder does not image-classify unmarked assets. Use `"allow_letterbox": true` or `"allow_black_outro": true` only for intentionally approved exceptions.
 
 ## `subtitle_rules` (Glossary Proofreading + Single-Line Anti-Wrap)
 

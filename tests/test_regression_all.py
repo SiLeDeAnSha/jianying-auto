@@ -468,7 +468,11 @@ class TestPhase2BatchValidateLeadersQC(unittest.TestCase):
             "total_tc": "00:00:10:00",
             "total_sec": 10.0,
         }
-        with mock.patch.object(ui, "_zoom_timeline_fit", return_value=True), \
+        identity = {"pid": 1, "editor_window_id": 9, "draft_name": "Test",
+                    "total_tc": stuck_prog["total_tc"]}
+        with mock.patch.object(ui, "_clear_clip_selection"), \
+             mock.patch.object(ui, "_detect_editor_draft_identity", return_value=identity), \
+             mock.patch.object(ui, "_zoom_timeline_fit", return_value=True), \
              mock.patch.object(ui, "_read_timeline_progress", return_value=stuck_prog), \
              mock.patch.object(ui, "click_frame_center"), \
              mock.patch.object(ui.time, "sleep"):

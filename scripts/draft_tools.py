@@ -4,7 +4,8 @@
 Subcommands:
   sync-info    Copy draft_content.json -> draft_info.json safely (refuses encrypted targets).
   validate     Static sanity check on a draft folder (JSON, tracks, duration, media paths, overlaps).
-  inspect      List drafts in the JianyingPro drafts directory or inspect one draft summary.
+  inspect      List drafts or inspect a draft (read-only metadata on encrypted drafts).
+  resolve-music Resolve a selected track from exact draft/cache metadata.
   search-enum  Search real enum names in the installed pyJianYingDraft package.
   remap-paths  Batch-remap absolute media paths across macOS/Windows/NAS for dual-machine rendering.
   pack-draft   Bundle draft JSON + all referenced media into a portable folder ready for Win11/NAS.
@@ -223,6 +224,191 @@ def _check_segments_integrity(data: dict[str, Any]) -> list[str]:
     return errs
 
 
+_DRAFT_SIDECAR_PATHS = (
+    "key_value.json",
+    "attachment_editing.json",
+    "common_attachment/attachment_id_mapping.json",
+)
+_AUDIO_EXTS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"})
+
+
+def _metadata_dict(path: Path) -> dict[str, Any]:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _scalar_id(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return str(value).strip()
+
+
+def _iter_metadata_objects(obj: Any):
+    # Iterate rather than recursing through optional sidecar schemas.
+    pending = [(obj, ())]
+    while pending:
+        value, ancestors = pending.pop()
+        if isinstance(value, dict):
+            yield value, ancestors
+            pending.extend((child, (*ancestors, str(key).casefold()))
+                           for key, child in reversed(list(value.items())))
+        elif isinstance(value, list):
+            pending.extend((child, ancestors) for child in reversed(value))
+
+
+def _first_id(obj: dict[str, Any], keys: tuple[str, ...]) -> str:
+    return next((v for k in keys if (v := _scalar_id(obj.get(k)))), "")
+
+
+def _track_title(obj: dict[str, Any]) -> str:
+    return _first_id(obj, ("musicName", "music_name", "materialName", "material_name", "title", "name"))
+
+
+def _declared_sound_refs(sidecars: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    refs = []
+    for source, data in sidecars:
+        if source == "draft_content.json" or source == "draft_info.json":
+            materials = data.get("materials")
+            rows = materials.get("audios", []) if isinstance(materials, dict) else []
+            if not isinstance(rows, list):
+                continue
+            rows = ((row, ("audios",)) for row in rows)
+        else:
+            rows = _iter_metadata_objects(data)
+        for row, ancestors in rows:
+            if not isinstance(row, dict):
+                continue
+            mid = _first_id(row, ("materialId", "material_id", "local_material_id"))
+            rid = _first_id(row, ("resourceId", "resource_id", "musicId", "music_id"))
+            if source in ("draft_content.json", "draft_info.json"):
+                mid = mid or _scalar_id(row.get("id"))
+            if not mid and not rid:
+                continue
+            path = _first_id(row, ("path", "filePath", "file_path"))
+            is_audio = (any("music" in k or "bgm" in k or "audio" in k for k in ancestors)
+                        or any(k in row for k in ("musicName", "music_name", "musicId", "music_id"))
+                        or Path(path).suffix.casefold() in _AUDIO_EXTS)
+            ref = {"material_id": mid, "resource_id": rid, "title": _track_title(row),
+                   "path": path, "source": source, "audio_metadata": is_audio}
+            if ref not in refs:
+                refs.append(ref)
+    return refs
+
+
+def _read_sidecars(draft_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    return [(name, obj) for name in _DRAFT_SIDECAR_PATHS
+            if (obj := _metadata_dict(draft_dir / name))]
+
+
+def _attachment_id_map(sidecars: list[tuple[str, dict[str, Any]]]) -> list[dict[str, str]]:
+    for name, obj in sidecars:
+        if name == "common_attachment/attachment_id_mapping.json":
+            body = obj.get("id_mapping", obj)
+            entries = body.get("mapping") if isinstance(body, dict) else None
+            if isinstance(entries, list):
+                return [{"short_id": short, "uuid": long}
+                        for row in entries if isinstance(row, dict)
+                        if (short := _scalar_id(row.get("short_id")))
+                        and (long := _scalar_id(row.get("uuid")))]
+    return []
+
+
+def _find_root_metadata(draft_dir: Path) -> tuple[dict[str, Any], str | None]:
+    for file in (draft_dir / "root_meta_info.json", draft_dir.parent / "root_meta_info.json"):
+        root = _metadata_dict(file)
+        if not root:
+            continue
+        stores = root.get("all_draft_store")
+        if isinstance(stores, list):
+            for row in stores:
+                if not isinstance(row, dict):
+                    continue
+                raw = _scalar_id(row.get("draft_fold_path"))
+                if raw and Path(raw).expanduser().resolve() == draft_dir:
+                    return row, file.name
+            # Never report another draft's metadata, even if its name is similar.
+            continue
+        if file.parent == draft_dir:
+            return root, file.name
+    return {}, None
+
+
+def _is_opaque_draft_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(8192).lstrip()
+    except OSError:
+        return False
+    if len(head) < 32 or head.startswith((b"{", b"[", b"\\xef\\xbb\\xbf{", b"\\xef\\xbb\\xbf[")):
+        return False
+    # JianYing 12 opaque files are ASCII/base64 envelopes; also recognize binary.
+    return b"\\x00" in head or re.fullmatch(rb"[A-Za-z0-9+/=_\\-\\r\\n]+", head) is not None
+
+
+def _metadata_number(row: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        value = _scalar_id(row.get(key))
+        if value.isdecimal() and int(value) > 0:
+            return int(value)
+    return None
+
+
+def _encrypted_draft_report(
+    draft_dir: Path, state_info: str, state_content: str, *, inspecting: bool, as_json: bool,
+) -> int:
+    root, root_source = _find_root_metadata(draft_dir)
+    sidecars = _read_sidecars(draft_dir)
+    audio_refs = _declared_sound_refs(sidecars)
+    duration = _metadata_number(root, "tm_duration", "duration_us", "duration")
+    mt = _metadata_number(root, "tm_draft_modified", "modified_at_us")
+    files = [draft_dir / name for name in ("draft_info.json", "draft_meta_info.json") if (draft_dir / name).is_file()]
+    fs_mt = max((file.stat().st_mtime for file in files), default=None)
+    sources = [name for name, _ in sidecars]
+    if root_source:
+        sources.insert(0, root_source)
+    warning = (
+        "Current JianYing draft is opaque/encrypted. Only plaintext companion metadata was read; "
+        "an older draft_content.json is not proof of the current timeline. Do not overwrite this draft. "
+        "Create a new version from a plaintext plan.json."
+    )
+    errors = [] if inspecting else ["Full validation unavailable: the current timeline is unreadable."]
+    payload = {
+        "ok": inspecting and bool(sources),
+        "mode": "encrypted_draft",
+        "metadata_only": True,
+        "full_validation": False,
+        "draft_dir": str(draft_dir),
+        "draft_info_state": state_info,
+        "draft_content_state": state_content,
+        "metadata_sources": sources,
+        "duration_sec": round(duration / 1_000_000, 3) if duration is not None else None,
+        "duration_us": duration,
+        "draft_modified_at_us": mt,
+        "filesystem_modified_at_sec": fs_mt,
+        "attachment_id_mappings": _attachment_id_map(sidecars),
+        "media_mappings": [ref for ref in audio_refs if ref["audio_metadata"]],
+        "bgm_material_ids": sorted({ref["material_id"] for ref in audio_refs
+                                    if ref["material_id"] and ref["audio_metadata"]}),
+        "warnings": [warning],
+        "errors": errors,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Draft: {draft_dir} [encrypted_draft, read-only metadata]")
+        print(f"  Duration: {payload['duration_sec']}s | Modified (us): {mt} | Sources: {', '.join(sources) or 'none'}")
+        print(f"  Attachment IDs: {len(payload['attachment_id_mappings'])} | BGM IDs: {', '.join(payload['bgm_material_ids']) or 'not available'}")
+        print(f"  WARN: {warning}")
+        for error in errors:
+            print(f"  ERR: {error}")
+    return 0 if payload["ok"] else 1
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     draft_dir = _resolve_draft_dir(args.draft, Path(args.root).expanduser())
     info_path = draft_dir / "draft_info.json"
@@ -233,6 +419,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
     ok_info, info_data, state_info = _is_plaintext_json(info_path)
     ok_content, content_data, state_content = _is_plaintext_json(content_path)
+
+    if ((not ok_info and _is_opaque_draft_file(info_path))
+            or (not ok_info and not ok_content and _is_opaque_draft_file(draft_dir / "draft_meta_info.json"))):
+        return _encrypted_draft_report(draft_dir, state_info, state_content,
+                                       inspecting=getattr(args, "inspect_metadata", False), as_json=args.json)
 
     if not info_path.exists():
         if IS_WIN and ok_content:
@@ -338,7 +529,7 @@ def _print_validation(
 def cmd_inspect(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser()
     if args.draft:
-        ns = argparse.Namespace(draft=args.draft, root=str(root), json=args.json)
+        ns = argparse.Namespace(draft=args.draft, root=str(root), json=args.json, inspect_metadata=True)
         return cmd_validate(ns)
 
     if not root.is_dir():
@@ -1484,6 +1675,141 @@ def cmd_list_music(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cache_records(music_root: Path) -> list[dict[str, str]]:
+    cfg = _metadata_dict(music_root / "downLoadcfg")
+    rows = cfg.get("list") or []
+    if not isinstance(rows, list):
+        return []
+    results = []
+    resolved_root = music_root.resolve()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = _scalar_id(row.get("path"))
+        rid = _first_id(row, ("resourceId", "materialId"))
+        if not name or not rid or rid.startswith("beat#"):
+            continue
+        # Config paths must be names rooted in this cache, not arbitrary paths.
+        if name != Path(name).name or "/" in name or chr(92) in name or ":" in name:
+            continue
+        path = music_root / name
+        if path.suffix.lower() not in _AUDIO_EXTS or not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved.parent != resolved_root:
+            continue
+        results.append({"resource_id": rid, "filename": name, "path": str(resolved),
+                        "title": _track_title(row)})
+    return results
+
+
+def cmd_resolve_music(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser()
+    payload: dict[str, Any] = {"ok": False, "matches": []}
+    try:
+        draft_arg = args.draft_flag or args.draft
+        draft_dir = _resolve_draft_dir(draft_arg, root) if draft_arg else None
+        chosen_id = (args.material_id or "").strip()
+        keyword = (args.name or "").strip().casefold()
+        if not (draft_dir or chosen_id or keyword):
+            raise ValueError("Supply a draft, --name, or --material-id. Refusing to guess from cache order.")
+        standard_root = draft_dir.parent if draft_dir and draft_dir.parent.name == "com.lveditor.draft" else root
+        music_root = _default_user_data_root(standard_root, args.user_data) / "Cache/music"
+        records = _cache_records(music_root)
+        payload["music_cache_dir"] = str(music_root)
+        if not records:
+            raise ValueError("No readable cache files with IDs in Cache/music/downLoadcfg.")
+        if draft_dir:
+            payload["draft_dir"] = str(draft_dir)
+            sidecars = _read_sidecars(draft_dir)
+            id_pairs = _attachment_id_map(sidecars)
+            # Only use authoritative draft_info, or a plaintext-only work draft.
+            # An encrypted saved draft can leave stale authored draft_content behind.
+            info = draft_dir / "draft_info.json"
+            source = "draft_info.json" if info.is_file() else "draft_content.json"
+            stored = _metadata_dict(draft_dir / source)
+            if stored:
+                sidecars.append((source, stored))
+            refs = _declared_sound_refs(sidecars)
+        else:
+            id_pairs = []
+            refs = [{"material_id": "", "resource_id": row["resource_id"], "title": row["title"],
+                     "path": "", "source": "downLoadcfg"} for row in records]
+
+        def equivalents(value: str) -> set[str]:
+            if not value:
+                return set()
+            result = {value}
+            for pair in id_pairs:
+                if value in pair.values():
+                    result.update(pair.values())
+            return result
+
+        # A selected title may live in key_value while the ID bridge lives in
+        # attachment_editing. Join names only through an identical or mapped ID.
+        title_by_id: dict[str, set[str]] = {}
+        for ref in refs:
+            if ref["title"]:
+                for id_value in equivalents(ref["material_id"]) | equivalents(ref["resource_id"]):
+                    title_by_id.setdefault(id_value, set()).add(ref["title"])
+        candidates: dict[str, dict[str, Any]] = {}
+        # A material ID links through a declared resource ID (or an identical cache ID).
+        # Titles can filter those results; they never resolve by cache mtime or proximity.
+        for ref in refs:
+            material_ids = equivalents(ref["material_id"])
+            resource_ids = equivalents(ref["resource_id"])
+            ids = resource_ids or material_ids
+            if chosen_id and chosen_id not in material_ids | resource_ids:
+                continue
+            recorded_filename = ref["path"].replace(chr(92), "/").rsplit("/", 1)[-1]
+            for row in records:
+                if row["resource_id"] not in ids:
+                    continue
+                title_options = {ref["title"], row["title"]}
+                for id_value in material_ids | resource_ids:
+                    title_options.update(title_by_id.get(id_value, ()))
+                title_options.discard("")
+                if keyword and not any(keyword in title.casefold() for title in title_options):
+                    continue
+                title = ref["title"] or row["title"] or (
+                    next(iter(title_options)) if len(title_options) == 1 else ""
+                )
+                match = candidates.setdefault(row["path"], {
+                    **row, "title": title, "material_ids": [], "sources": [],
+                })
+                if ref["material_id"] and ref["material_id"] not in match["material_ids"]:
+                    match["material_ids"].append(ref["material_id"])
+                if ref["source"] not in match["sources"]:
+                    match["sources"].append(ref["source"])
+                if recorded_filename == row["filename"]:
+                    match["exact_draft_filename"] = True
+        matches = list(candidates.values())
+        exact = [match for match in matches if match.get("exact_draft_filename")]
+        if len(exact) == 1:
+            # Exact paths break ties only between alternate downloads of the SAME track.
+            if all(match["resource_id"] == exact[0]["resource_id"] for match in matches):
+                matches = exact
+        payload["matches"] = sorted(matches, key=lambda item: (item["resource_id"], item["filename"]))
+        if len(matches) != 1:
+            raise ValueError(
+                "No deterministic match. Select the track in JianYing and provide its draft or exact material ID."
+                if not matches else
+                "Ambiguous cache matches. Specify an exact material ID or use a draft that records its exact cache filename."
+            )
+        payload["ok"] = True
+        payload["track"] = matches[0]
+    except (OSError, ValueError) as exc:
+        payload["error"] = str(exc)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif payload["ok"]:
+        track = payload["track"]
+        print(f"{track['path']} (resourceId={track['resource_id']}, source={', '.join(track['sources'])})")
+    else:
+        print(f"ERROR: {payload['error']}", file=sys.stderr)
+    return 0 if payload["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cross-platform utilities for jianying-auto (macOS & Windows).")
     parser.add_argument("--root", default=str(DEFAULT_DRAFT_ROOT), help="JianyingPro draft root directory.")
@@ -1568,6 +1894,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mu.add_argument("--limit", type=int, default=50, help="Max tracks to return (0 = all, default: 50).")
     p_mu.add_argument("--json", action="store_true", help="Print JSON output.")
     p_mu.set_defaults(func=cmd_list_music)
+
+    p_rmu = sub.add_parser("resolve-music", help="Resolve a selected music track from draft and cache IDs (never mtime).")
+    music_draft = p_rmu.add_mutually_exclusive_group()
+    music_draft.add_argument("draft", nargs="?", help="Optional draft name or absolute path.")
+    music_draft.add_argument("--draft", dest="draft_flag", help="Optional draft name or absolute path.")
+    p_rmu.add_argument("--name", help="Substring of a title recorded in trusted local metadata.")
+    p_rmu.add_argument("--material-id", help="Exact material or resource ID.")
+    p_rmu.add_argument("--user-data", help="Override JianYing User Data.")
+    p_rmu.add_argument("--json", action="store_true", help="Print JSON.")
+    p_rmu.set_defaults(func=cmd_resolve_music)
 
     return parser
 

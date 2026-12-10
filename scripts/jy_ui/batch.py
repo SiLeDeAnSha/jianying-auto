@@ -29,7 +29,9 @@ from .core import (
     cua_call,
 )
 from .timeline import (
+    TimelineSafetyError,
     _detect_editor_draft_identity,
+    _verify_timeline_length,
     cmd_hide,
     cmd_open,
     cmd_preview_frames,
@@ -192,7 +194,18 @@ def _dispatch_batch_step(step: dict[str, Any], default_wait: float = 25.0) -> di
     prev_sink = core._EMIT_SINK
     core._EMIT_SINK = sink
     step_rc = 0
+    before = None
+    # Opening/restarting changes the editor; resource insertion and speed can change length intentionally.
+    # Windows OCR-only builds do not expose a reliable totalProgress label.
+    panel = str(step.get("panel", "")).lower()
+    guard = op in ("stabilize", "toggle-panel") or (
+        op == "set-param" and panel not in ("speed", "video_speed", "变速")
+    )
     try:
+        if guard and not core.IS_WIN:
+            before = _detect_editor_draft_identity()
+            if not before.get("total_tc"):
+                raise TimelineSafetyError("Could not read timeline duration before the inspector step.")
         if op == "restart":
             step_rc = cmd_restart(argparse.Namespace(wait=wait))
         elif op == "open":
@@ -302,6 +315,20 @@ def _dispatch_batch_step(step: dict[str, Any], default_wait: float = 25.0) -> di
             ))
         else:
             raise UIError(f"Unsupported batch op: {op!r}")
+        if before:
+            _verify_timeline_length(before, _detect_editor_draft_identity())
+    except FocusYieldedError:
+        raise
+    except TimelineSafetyError:
+        raise
+    except Exception:
+        if before:
+            try:
+                after = _detect_editor_draft_identity()
+            except Exception as exc:
+                raise TimelineSafetyError("Could not verify timeline after a failed inspector step; stopped.") from exc
+            _verify_timeline_length(before, after)
+        raise
     finally:
         core._EMIT_SINK = prev_sink
 
@@ -347,6 +374,10 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
     if args.resume and ckpt_path.exists():
         ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if ckpt.get("timeline_safety_stop"):
+            raise TimelineSafetyError(
+                "This batch stopped on timeline safety. Inspect the draft and use a fresh batch/checkpoint."
+            )
         if ckpt.get("ops_hash") != ops_hash:
             raise UIError(
                 f"Checkpoint {ckpt_path} ops_hash mismatch ({ckpt.get('ops_hash')} != {ops_hash}); "
@@ -365,7 +396,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
     failed_steps: list[dict[str, Any]] = []
     resume_identity_verified = False
 
-    def _save_ckpt(*, paused_at: str | None = None, failed_at: str | None = None) -> None:
+    def _save_ckpt(*, paused_at: str | None = None, failed_at: str | None = None, safety_stop: bool = False) -> None:
         payload: dict[str, Any] = {
             "ops_file": str(ops_path),
             "ops_hash": ops_hash,
@@ -379,6 +410,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
             payload["paused_at"] = paused_at
         if failed_at:
             payload["failed_at"] = failed_at
+        if safety_stop:
+            payload["timeline_safety_stop"] = True
         _write_checkpoint_atomic(ckpt_path, payload)
 
     for idx, step in enumerate(steps):
@@ -436,8 +469,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
             failed_steps.append(err_entry)
             step_results = [r for r in step_results if r.get("index") != idx]
             step_results.append(err_entry)
-            _save_ckpt(failed_at=label)
-            if not args.continue_on_error:
+            _save_ckpt(failed_at=label, safety_stop=isinstance(exc, TimelineSafetyError))
+            if isinstance(exc, TimelineSafetyError) or not args.continue_on_error:
                 return _emit(
                     {
                         "ok": False,

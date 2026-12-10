@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import enum
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,13 +26,21 @@ import tempfile
 import time
 from typing import Any
 
+if __package__:
+    from .interview_rules import validate_interview_plan
+    from .subtitle_tools import check_cjk_punctuation_font, visual_width
+    from .title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
+else:
+    from interview_rules import validate_interview_plan
+    from subtitle_tools import check_cjk_punctuation_font, visual_width
+    from title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
+
 IS_WIN = sys.platform == "win32"
 
 FREE_COMMERCIAL_FONT_KEYWORDS = (
     "思源",
     "阿里",
     "站酷",
-    "台北黑体",
     "得意黑",
     "鸿蒙",
     "harmony",
@@ -66,7 +75,7 @@ EXAMPLE_SCHEMA: dict[str, Any] = {
     },
     "text_styles": {
         "title": {
-            "font": "台北黑体_Bold",
+            "font": "HarmonyOS_Sans_SC_Bold",
             "size": 11.0,
             "bold": True,
             "color": "#FFFFFF",
@@ -78,7 +87,7 @@ EXAMPLE_SCHEMA: dict[str, Any] = {
             "anim_dur": 0.2,
         },
         "subtitle": {
-            "font": "台北黑体_Bold",
+            "font": "HarmonyOS_Sans_SC_Bold",
             "size": 5.4,
             "bold": True,
             "color": "#FFFFFF",
@@ -760,15 +769,13 @@ def _validate_and_apply_leaders(
         if lt_track_name in used_track_names:
             raise ValueError(f"auto_lower_thirds track name {lt_track_name!r} already exists in plan.tracks.")
         default_lt_style: dict[str, Any] = {
-            "font": "台北黑体_Bold",
+            "font": "HarmonyOS_Sans_SC_Bold",
             "size": 6.2,
             "bold": True,
             "color": "#FFFFFF",
             "align": 0,
             "border": {"color": "#0A1426", "alpha": 0.9, "width": 18.0},
             "shadow": {"color": "#000000", "alpha": 0.75, "diffuse": 12.0, "distance": 4.0},
-            "background": {"color": "#0D2447", "style": 1, "alpha": 0.82, "round_radius": 0.18, "height": 0.16, "width": 0.18},
-            "allow_background": True,
             "anim_in": "渐显",
             "anim_out": "渐隐",
             "anim_dur": 0.25,
@@ -860,6 +867,247 @@ def _atomic_publish_draft_dir(staged_dir: Path, target_dir: Path, *, allow_repla
             shutil.rmtree(backup_dir, ignore_errors=True)
 
 
+def _validate_hard_cut_tails(segments: list[dict[str, Any]]) -> None:
+    for segment in segments:
+        protected = segment.get("hard_cut_tail", False)
+        if not isinstance(protected, bool):
+            raise ValueError(f"{segment['_label']}: hard_cut_tail must be true or false.")
+        # JianYing attaches the transition to the outgoing segment.
+        if protected and segment.get("transition"):
+            raise ValueError(
+                f"{segment['_label']}: hard_cut_tail conflicts with an outgoing transition; "
+                "remove the transition to keep rejected source frames out of the cut."
+            )
+
+
+def _effective_text_style(seg: dict[str, Any], text_styles: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    raw = seg.get("style")
+    style: dict[str, Any] = {}
+    if isinstance(raw, str):
+        if raw not in text_styles:
+            raise ValueError(f"{seg['_label']}: unknown text_style {raw!r}.")
+        style.update(text_styles[raw])
+    elif isinstance(raw, dict):
+        if raw.get("base") in text_styles:
+            style.update(text_styles[raw["base"]])
+        style.update(raw)
+    for key in ("font", "size", "bold", "italic", "underline", "color", "alpha", "align",
+                "letter_spacing", "line_spacing", "auto_wrapping", "max_line_width",
+                "border", "shadow", "background", "allow_background", "word_art", "effect_id",
+                "anim_in", "anim_out", "anim_dur", "anim_in_dur", "anim_out_dur", "anim_loop",
+                "optical_center_punct", "title_safe", "role"):
+        if seg.get(key) is not None:
+            style[key] = seg[key]
+    return style
+
+
+def _estimate_text_box(seg: dict[str, Any], style: dict[str, Any], width: int, height: int, visual_width: Any):
+    """Static, canvas-normalized estimate; alignment is inside the centered clip box."""
+    if seg.get("layout_bbox") is not None:
+        x, y, w, h = map(float, seg["layout_bbox"])
+        if not (0 <= x < x + w <= 1 and 0 <= y < y + h <= 1):
+            raise ValueError(f"{seg['_label']}: layout_bbox must be [x,y,width,height] inside the normalized canvas.")
+        return x, y, x + w, y + h
+    clip = seg.get("clip") or {}
+    if seg.get("keyframes") or float(clip.get("rotation", 0)) or style.get("word_art") or style.get("effect_id"):
+        return None  # Unknown glyph/position bounds; author a measured layout_bbox to validate this layer.
+    lines = str(seg.get("text") or "").splitlines()
+    if not lines or float(style.get("alpha", 1)) <= 0 or float(clip.get("alpha", 1)) <= 0:
+        return None
+    em = float(style.get("size", 6)) * height / 100
+    if not math.isfinite(em) or em <= 0:
+        raise ValueError(f"{seg['_label']}: text size must be positive and finite.")
+    line_widths = [visual_width(s) * em + max(0, len(s) - 1) * max(0, float(style.get("letter_spacing", 0)))
+                   for s in lines]
+    nlines = len(lines)
+    pixel_width = max(line_widths)
+    if style.get("auto_wrapping"):
+        wrap_at = width * float(style.get("max_line_width", .82))
+        if not 0 < wrap_at <= width:
+            raise ValueError(f"{seg['_label']}: max_line_width must be in (0, 1].")
+        nlines = sum(max(1, math.ceil(w / wrap_at)) for w in line_widths)
+        pixel_width = min(pixel_width, wrap_at)
+    pixel_height = em * (1 + 1.15 * (nlines - 1)) + (nlines - 1) * max(0, float(style.get("line_spacing", 0)))
+    px, py = seg.get("pos") or (0, 0)
+    cx = (1 + float(clip.get("transform_x", clip.get("tx", px)))) / 2
+    cy = (1 - float(clip.get("transform_y", clip.get("ty", py)))) / 2
+    half_w = pixel_width * abs(float(clip.get("scale_x", clip.get("scale", 1)))) / (2 * width)
+    half_h = pixel_height * abs(float(clip.get("scale_y", clip.get("scale", 1)))) / (2 * height)
+    if not all(math.isfinite(v) for v in (cx, cy, half_w, half_h)):
+        raise ValueError(f"{seg['_label']}: text bounds must be finite.")
+    return cx - half_w, cy - half_h, cx + half_w, cy + half_h
+
+
+def _validate_text_layout(resolved_tracks: list, text_styles: dict, width: int, height: int,
+                          allow_tw_punct: bool, cards: list, warnings: list[str]) -> None:
+    overlays = []
+    for t_type, _, segments in resolved_tracks:
+        if t_type != "text":
+            continue
+        for seg in segments:
+            style = _effective_text_style(seg, text_styles)
+            check_cjk_punctuation_font(str(seg.get("text") or ""), str(style.get("font") or ""),
+                                       seg["_label"], allow_tw_punct)
+            if seg.get("allow_text_overlap") is True:
+                continue
+            box = _estimate_text_box(seg, style, width, height, visual_width)
+            if box is None:
+                if seg.get("keyframes") or style.get("word_art") or style.get("effect_id") or (seg.get("clip") or {}).get("rotation"):
+                    warnings.append(f"{seg['_label']}: exact text bounds unavailable; supply layout_bbox to check overlap.")
+                continue
+            start = seg["_start_us"]
+            overlays.append((start, start + seg["_dur_us"], seg["_label"], box))
+    for card in cards:
+        seg = card["segment"]
+        if not card["allow_overlap"]:
+            start = seg["_start_us"]
+            overlays.append((start, start + seg["_dur_us"], seg["_label"], card["box"]))
+    active: list[tuple] = []
+    for start, end, label, box in sorted(overlays):
+        active = [row for row in active if row[0] > start]
+        for _, other_label, other in active:
+            # Pixel rounding and the approximate font metrics can produce 1–2 px edge noise.
+            ix = min(box[2], other[2], 1) - max(box[0], other[0], 0)
+            iy = min(box[3], other[3], 1) - max(box[1], other[1], 0)
+            if ix * width > 2 and iy * height > 2:
+                raise ValueError(
+                    f"ERROR text layout overlap at {start / 1e6:.3f}s: {other_label} and {label}. "
+                    "Separate the boxes or explicitly allow the intentional overlap."
+                )
+        active.append((end, label, box))
+
+
+def _card_font(path: Path | None, size: int, index: int, content: str) -> Any:
+    from PIL import ImageFont
+
+    if path is None:
+        windows_fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+        paths = [
+            Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            windows_fonts / "msyh.ttc",
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        ]
+    else:
+        paths = [path]
+    for p in paths:
+        if not p.is_file():
+            continue
+        font = ImageFont.truetype(str(p), size, index=index)
+        # FreeType returns its .notdef mask for unrepresented Unicode characters.
+        missing = font.getmask(chr(0x10FFFF))
+        missing_mask = (missing.size, bytes(missing))
+        if all((mask.size, bytes(mask)) != missing_mask for mask in
+               (font.getmask(ch) for ch in set(content) if not ch.isspace())):
+            return font
+    if path is None and content.isascii():
+        return ImageFont.load_default(size=size)
+    raise ValueError("No lower_third font covers its text; provide font_path to a suitable local OTF/TTF/TTC.")
+
+
+def _prepare_lower_thirds(raw: Any, width: int, height: int, plan_dir: Path | None,
+                          media_root: Path | None, allow_tw_punct: bool) -> list:
+    from PIL import Image, ImageDraw
+    if raw is None or raw == []:
+        return []
+    if width <= 0 or height <= 0 or width * height > 35_400_000:
+        raise ValueError("lower_third requires a supported positive canvas up to 35.4 megapixels.")
+    specs = raw if isinstance(raw, list) else [raw]
+    cards: list[dict[str, Any]] = []
+    cursor = 0.0
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    for index, config in enumerate(specs, start=1):
+        if not isinstance(config, dict):
+            raise ValueError("lower_third must be an object or a list of objects.")
+        label = f"lower_third[{index - 1}]"
+        name = str(config.get("name") or "").strip()
+        title = str(config.get("title") or "").strip()
+        topic_role = str(config.get("topic_role") or "").strip()
+        if topic_role and topic_role not in title:
+            title = f"{title} · {topic_role}"
+        if any(not s or len(s) > 120 or any(ord(ch) < 32 for ch in s) for s in (name, title)):
+            raise ValueError(f"{label}: require a single-line name and title, each 1–120 characters.")
+        start, dur = _compute_seg_timing(config, cursor, label)
+        cursor = start + dur
+        x, y = map(float, config.get("pos", (.07, .72)))
+        sizes = (
+            int(config.get("name_size", max(12, round(height * .052)))),
+            int(config.get("title_size", max(10, round(height * .031)))),
+        )
+        if not (0 <= x < 1 and 0 <= y < 1 and all(8 <= size <= min(512, height) for size in sizes)):
+            raise ValueError(f"{label}: pos must be normalized from the top left; sizes must fit the canvas.")
+        font_path = _resolve_aux_file(str(config["font_path"]), plan_dir, media_root) if config.get("font_path") else None
+        fonts = [_card_font(font_path, size, int(config.get("font_index", 0)), content)
+                 for size, content in zip(sizes, (name, title), strict=True)]
+        for font, body in zip(fonts, (name, title), strict=True):
+            family = " ".join(font.getname()) if hasattr(font, "getname") else ""
+            check_cjk_punctuation_font(body, f"{family} {font_path.name if font_path else ''}", label, allow_tw_punct)
+        # Use measured ink bounds so the glyph edge, not the font bearing, aligns.
+        x0, y0 = round(x * width), round(y * height)
+        line_width, inset, gap = max(2, round(height * .004)), max(6, round(height * .014)), max(4, round(height * .009))
+        text_x = x0 + line_width + inset
+        bottom, right = y0, text_x
+        glyphs = []
+        for body, font, tint in zip((name, title), fonts, ((251, 248, 236, 255), (235, 231, 218, 255)), strict=True):
+            left, top, stop_x, stop_y = measure.textbbox((0, 0), body, font=font)
+            glyphs.append(((text_x - left, bottom - top), body, font, tint))
+            right = max(right, text_x + stop_x - left)
+            bottom += stop_y - top + gap
+        bottom -= gap
+        shadow_pad = max(1, round(height * .001)) + 1
+        if right + shadow_pad > width or bottom + shadow_pad > height:
+            raise ValueError(f"{label}: card exceeds the canvas; move it or reduce font size.")
+        cards.append({
+            "segment": {"_start_us": _to_us(start), "_dur_us": _to_us(dur), "_label": label,
+                        "_lower_third_index": index - 1},
+            "line": (x0, y0, x0 + line_width - 1, bottom - 1),
+            "glyphs": glyphs,
+            "box": (x0 / width, y0 / height, (right + shadow_pad) / width, (bottom + shadow_pad) / height),
+            "allow_overlap": config.get("allow_text_overlap") is True,
+            "relative_path": Path("generated") / f"lower_third_{index:03d}.png",
+        })
+    normalized = sorted(cards, key=lambda card: card["segment"]["_start_us"])
+    for a, b in zip(normalized, normalized[1:]):
+        s, t = a["segment"], b["segment"]
+        if s["_start_us"] + s["_dur_us"] > t["_start_us"]:
+            raise ValueError(f"Overlapping lower thirds: {s['_label']} and {t['_label']}.")
+    return normalized
+
+
+def _render_lower_third(card: dict, width: int, height: int, output: Path) -> None:
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGBA", (width, height))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle(card["line"], fill=(187, 148, 91, 255))
+    shift = max(1, round(height * .001))
+    for (x, y), body, font, _ in card["glyphs"]:
+        draw.text((x + shift, y + shift), body, font=font, fill=(0, 0, 0, 76))
+    for xy, body, font, color in card["glyphs"]:
+        draw.text(xy, body, font=font, fill=color)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    image.save(output, format="PNG")
+
+
+def _relocate_card_paths(stage: Path, destination: Path, cards: list) -> None:
+    # Validate existing staging paths first, then rewrite only our generated material paths before rename.
+    replacements = {str(stage / c["relative_path"]): str(destination / c["relative_path"]) for c in cards}
+    for filename in ("draft_content.json", "draft_info.json"):
+        path = stage / filename
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        materials = data.get("materials") or {}
+        relocated = set()
+        for item in (materials.get("videos") or []):
+            if item.get("path") in replacements:
+                old_path = item["path"]
+                item["path"] = replacements[old_path]
+                relocated.add(old_path)
+        if filename == "draft_content.json" and relocated != set(replacements):
+            raise ValueError("Generated lower_third assets were not registered in the staging draft.")
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     try:
         import pyJianYingDraft as draft
@@ -908,10 +1156,11 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                 s["pos"] = srt_cfg["pos"]
         tracks_cfg.append({"type": "text", "name": srt_cfg.get("track", "Subtitles"), "segments": srt_segs})
 
-    if not tracks_cfg:
-        raise ValueError("Plan has no tracks defined.")
-
     plan_dir = Path(args.plan).expanduser().resolve().parent if (getattr(args, "plan", None) and args.plan != "-") else None
+    allow_tw_punct = bool(getattr(args, "allow_tw_punct", False) or plan.get("allow_tw_punct") is True)
+    cards = _prepare_lower_thirds(plan.get("lower_third"), width, height, plan_dir, media_root, allow_tw_punct)
+    if not tracks_cfg and not cards:
+        raise ValueError("Plan has no tracks defined.")
     subtitle_report = _apply_subtitle_rules(
         tracks_cfg,
         plan,
@@ -986,6 +1235,8 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                     f"Overlap on track {t_name!r}: segment[{i1}] ends at {e1/1e6:.3f}s, "
                     f"segment[{i2}] starts at {s2/1e6:.3f}s (overlap {(e1-s2)/1e6:.3f}s)."
                 )
+        if t_type == "video":
+            _validate_hard_cut_tails(norm_segs)
         resolved_tracks.append((t_type, t_name, norm_segs))
 
     # Government/conference leader protocol order & verbatim title redline enforcement
@@ -1000,6 +1251,21 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         cli_leaders_file=getattr(args, "leaders", None),
         warnings=warnings,
     )
+
+    interview_report = validate_interview_plan(plan, width, height, resolved_tracks)
+    title_report = prepare_title_layout(
+        resolved_tracks, text_styles, width, height, _effective_text_style,
+        auto_optical=interview_report is not None,
+    )
+    if title_report:
+        warnings.extend(title_report["spacing_warnings"])
+    _validate_text_layout(resolved_tracks, text_styles, width, height, allow_tw_punct, cards, warnings)
+    cards_track = "LowerThirdCards"
+    if cards:
+        if cards_track in used_track_names:
+            raise ValueError(f"Track name {cards_track!r} is reserved when lower_third is used.")
+        resolved_tracks.append(("video", cards_track, [c["segment"] for c in cards]))
+    card_map = {c["segment"]["_lower_third_index"]: c for c in cards}
 
     # Build script (in-memory during dry_run, or inside an isolated staging dir before atomic publish)
     stage_root: Path | None = None
@@ -1031,7 +1297,16 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                 dur_us = seg_cfg["_dur_us"]
 
                 if t_type == "video":
-                    path = _resolve_media_path(str(seg_cfg["src"]), media_map, media_root)
+                    if cards and t_name == cards_track:
+                        card = card_map[seg_cfg["_lower_third_index"]]
+                        if args.dry_run:
+                            actual_max_end_us = max(actual_max_end_us, start_us + dur_us)
+                            continue
+                        assert stage_draft_dir is not None
+                        path = stage_draft_dir / card["relative_path"]
+                        _render_lower_third(card, width, height, path)
+                    else:
+                        path = _resolve_media_path(str(seg_cfg["src"]), media_map, media_root)
                     mat = _get_video_mat(path)
                     speed = float(seg_cfg.get("speed", 1.0))
                     if speed <= 0:
@@ -1168,20 +1443,7 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                     text_body = str(seg_cfg.get("text") or "")
                     if not text_body:
                         raise ValueError(f"{label}: text segment has empty 'text'.")
-                    style_cfg: dict[str, Any] = {}
-                    raw_style = seg_cfg.get("style")
-                    if isinstance(raw_style, str):
-                        if raw_style not in text_styles:
-                            raise ValueError(f"{label}: unknown text_style {raw_style!r}.")
-                        style_cfg.update(text_styles[raw_style])
-                    elif isinstance(raw_style, dict):
-                        if raw_style.get("base") and raw_style["base"] in text_styles:
-                            style_cfg.update(text_styles[raw_style["base"]])
-                        style_cfg.update(raw_style)
-                    # Direct segment overrides
-                    for k in ("font", "size", "bold", "italic", "underline", "color", "alpha", "align", "border", "shadow", "background", "allow_background", "word_art", "effect_id", "anim_in", "anim_out", "anim_dur", "anim_loop"):
-                        if k in seg_cfg and seg_cfg[k] is not None:
-                            style_cfg[k] = seg_cfg[k]
+                    style_cfg = _effective_text_style(seg_cfg, text_styles)
 
                     font_enum = None
                     if style_cfg.get("font"):
@@ -1201,7 +1463,7 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                         "color": _parse_color(style_cfg.get("color"), (1.0, 1.0, 1.0)),
                         "alpha": float(style_cfg.get("alpha", 1.0)),
                         "align": int(style_cfg.get("align", 1)),
-                        "letter_spacing": int(style_cfg.get("letter_spacing", 0)),
+                        "letter_spacing": native_spacing(style_cfg.get("letter_spacing", 0), label),
                         "line_spacing": int(style_cfg.get("line_spacing", 0)),
                         "auto_wrapping": bool(style_cfg.get("auto_wrapping", False)),
                         "max_line_width": float(style_cfg.get("max_line_width", 0.82)),
@@ -1295,12 +1557,16 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                                     "has_explicit_bg": bool(bg_obj is not None),
                                 })
 
-                    anim_dur = style_cfg.get("anim_dur", 0.25)
-                    anim_dur_us = _to_us(float(anim_dur)) if isinstance(anim_dur, (int, float)) else str(anim_dur)
                     if style_cfg.get("anim_in"):
-                        seg.add_animation(_resolve_enum(draft, ["TextIntro"], str(style_cfg["anim_in"])), duration=anim_dur_us)
+                        seg.add_animation(
+                            _resolve_enum(draft, ["TextIntro"], str(style_cfg["anim_in"])),
+                            duration=animation_duration(style_cfg, "in", label, draft.tim),
+                        )
                     if style_cfg.get("anim_out"):
-                        seg.add_animation(_resolve_enum(draft, ["TextOutro"], str(style_cfg["anim_out"])), duration=anim_dur_us)
+                        seg.add_animation(
+                            _resolve_enum(draft, ["TextOutro"], str(style_cfg["anim_out"])),
+                            duration=animation_duration(style_cfg, "out", label, draft.tim),
+                        )
                     if style_cfg.get("anim_loop"):
                         seg.add_animation(_resolve_enum(draft, ["TextLoopAnim"], str(style_cfg["anim_loop"])))
                     if seg_cfg.get("keyframes"):
@@ -1334,6 +1600,16 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
             result["subtitle_report"] = subtitle_report
         if leaders_report is not None:
             result["leaders_report"] = leaders_report
+
+        if title_report is not None:
+            result["title_layout"] = title_report
+        if interview_report is not None:
+            result["interview"] = interview_report
+        if cards:
+            result["lower_thirds"] = [
+                {"path": str(draft_dir / c["relative_path"]), "bbox": c["box"]}
+                for c in cards
+            ]
 
         if args.dry_run:
             return result
@@ -1381,6 +1657,8 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
                 result["ok"] = False
 
         if result["ok"]:
+            if cards:
+                _relocate_card_paths(stage_draft_dir, draft_dir, cards)
             _atomic_publish_draft_dir(stage_draft_dir, draft_dir, allow_replace=args.allow_replace)
         return result
     finally:
@@ -1395,6 +1673,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user-data", help="Optional override for JianyingPro User Data directory (for Cache/artistEffect native word-arts).")
     p.add_argument("--glossary", action="append", default=[], help="Optional extra glossary .txt/.json file for subtitle typo fixing.")
     p.add_argument("--leaders", help="Optional leaders.json roster file for strict protocol order & title redline validation.")
+    p.add_argument("--allow-tw-punct", action="store_true", help="Explicitly allow TW/HK centered punctuation fonts on Chinese text.")
     p.add_argument("--allow-replace", action="store_true", help="Allow overwriting an existing draft folder.")
     p.add_argument("--dry-run", action="store_true", help="Validate plan, paths, enums, and overlaps without writing files.")
     p.add_argument("--skip-sync", action="store_true", help="Skip automatic draft_tools.py sync-info.")
@@ -1419,6 +1698,11 @@ def main() -> int:
         plan = json.loads(raw_text)
         res = build_draft(plan, args)
         return _emit(res, code=0 if res.get("ok") else 1)
+    except TitleRulesError as exc:
+        return _emit({
+            "ok": False, "error": str(exc), "title_layout": exc.title_report,
+            "warnings": exc.title_report["spacing_warnings"],
+        }, code=1)
     except Exception as exc:
         return _emit({"ok": False, "error": str(exc)}, code=1)
 

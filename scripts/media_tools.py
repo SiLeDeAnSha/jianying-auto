@@ -10,6 +10,10 @@ Subcommands:
   speech-pauses  Analyze mono PCM RMS energy to detect speech segments & natural pauses.
   detect-beats   Estimate BPM, beat grid, energy drops, and recommended beat-aligned trim start.
   duck-bgm       Render a 48kHz stereo smoothly ducked BGM WAV with fades and no clicks.
+  audio-preflight  Check stereo interview channel balance and optionally repair a copy.
+  polish-voice   Render offline 48kHz dialogue stems and report measured loudness.
+  master-bgm     Master edit-length music with adaptive dialogue ducking and optional natural ending.
+  calibrate-sfx  Trim, level, limit and vary a user-supplied effect.
   audit-color    Run FFmpeg signalstats across clips to measure exposure/saturation & suggest native offsets.
 """
 from __future__ import annotations
@@ -737,6 +741,549 @@ def cmd_duck_bgm(args: argparse.Namespace) -> int:
     )
 
 
+
+def _ffmpeg(ffmpeg: str, args: list[str], *, loglevel: str = "error") -> str:
+    p = subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-v", loglevel, *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if p.returncode:
+        raise RuntimeError(f"FFmpeg failed: {p.stderr.strip()[-1400:]}")
+    return p.stderr
+
+
+def _finite_float(raw: str | float | None) -> float | None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _audio_meta(path: Path, ffprobe: str) -> dict[str, Any]:
+    meta = probe_file(path, ffprobe)
+    if not meta["ok"]:
+        raise ValueError(f"Could not probe {path.name}: {meta.get('error')}.")
+    if not meta["has_audio"] or meta["duration_sec"] <= 0:
+        raise ValueError(f"No usable audio stream in {path.name}.")
+    return meta
+
+
+def _channel_levels(ffmpeg: str, path: Path) -> list[float | None]:
+    log = _ffmpeg(ffmpeg, [
+        "-i", str(path), "-map", "0:a:0",
+        "-af", "astats=measure_perchannel=RMS_level:measure_overall=none",
+        "-f", "null", "-",
+    ], loglevel="info")
+    return [
+        _finite_float(value)
+        for value in re.findall(r"RMS level dB:\s*([-\w.]+)", log)
+    ]
+
+
+def _left_right(levels: list[float | None]) -> dict[str, Any]:
+    left, right = levels
+    # Exact digital silence is -infinity; report it as null, never NaN/Inf in JSON.
+    l_val = left if left is not None else -math.inf
+    r_val = right if right is not None else -math.inf
+    both_silent = left is None and right is None
+    difference = 0.0 if both_silent else abs(l_val - r_val)
+    suspect = difference >= 12.0 and min(l_val, r_val) < -50.0 and not both_silent
+    return {
+        "left_rms_dbfs": left, "right_rms_dbfs": right,
+        "channel_gap_db": difference if math.isfinite(difference) else None,
+        "strong_channel": ("left" if l_val > r_val else "right") if suspect else None,
+        "status": "mono_channel_mismatch" if suspect else "silent" if both_silent else "stereo",
+    }
+
+
+def _inspect_channels(ffmpeg: str, path: Path, meta: dict[str, Any]) -> dict[str, Any]:
+    count = meta["channels"]
+    if count == 1:
+        return {"status": "mono", "strong_channel": None}
+    if count != 2:
+        return {"status": "unsupported_channel_layout", "strong_channel": None}
+    levels = _channel_levels(ffmpeg, path)
+    if len(levels) != 2:
+        raise RuntimeError(f"Could not measure both audio channels of {path.name}.")
+    return _left_right(levels)
+
+
+def _duplicate_channel(label: str) -> str:
+    idx = 0 if label == "left" else 1
+    return f"pan=stereo|c0=c{idx}|c1=c{idx}"
+
+
+def _output_path(raw: str | Path, *, extension: str | None = None) -> Path:
+    p = Path(raw).expanduser().absolute()
+    if extension is not None and p.suffix.lower() != extension:
+        raise ValueError(f"Expected a {extension} output path: {p}")
+    if not p.suffix:
+        raise ValueError(f"Output needs a file extension: {p}")
+    if p.exists() or p.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite: {p}")
+    return p
+
+
+def _publish_new_audio(staged: Path, target: Path) -> None:
+    """Publish finished bytes without replacing even a concurrently created path."""
+    try:
+        os.link(staged, target)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        # External FAT/exFAT drives may support neither hardlinks nor POSIX link replacement.
+        pass
+    with staged.open("rb") as source:
+        fd = target.open("xb")
+        try:
+            with fd:
+                shutil.copyfileobj(source, fd)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+
+
+def _batch_audio(args: argparse.Namespace, operation) -> int:
+    output_root = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+    if output_root:
+        for raw in args.inputs:
+            entry = Path(raw).expanduser().resolve()
+            if entry.is_dir() and entry == output_root:
+                raise ValueError("Use an output directory separate from input directories.")
+    files = _collect_inputs(args.inputs, VIDEO_EXTS | AUDIO_EXTS, recursive=not args.no_recursive)
+    if output_root:
+        files = [path for path in files if output_root not in path.parents]
+    if not files:
+        raise ValueError("No audio/video inputs found outside the output directory.")
+    items = []
+    ffmpeg, ffprobe = _find_binary("ffmpeg"), _find_binary("ffprobe")
+    for path in files:
+        try:
+            items.append({"input": str(path), "ok": True, **operation(ffmpeg, ffprobe, path, output_root)})
+        except (ValueError, OSError, RuntimeError) as exc:
+            items.append({"input": str(path), "ok": False, "error": str(exc)})
+    ok = all(i["ok"] for i in items)
+    return _emit({"ok": ok, "count": len(items), "files": items}, code=0 if ok else 1)
+
+
+def cmd_audio_preflight(args: argparse.Namespace) -> int:
+    if args.fix and not args.out_dir:
+        raise ValueError("--fix requires a separate --out-dir.")
+
+    def check(ffmpeg: str, ffprobe: str, path: Path, out_dir: Path | None) -> dict[str, Any]:
+        meta = _audio_meta(path, ffprobe)
+        inspected = _inspect_channels(ffmpeg, path, meta)
+        result = {"channels": meta["channels"], **inspected, "fixed": False}
+        channel = inspected["strong_channel"]
+        if not (args.fix and channel and out_dir):
+            return result
+        has_video = meta["has_video"]
+        # Prefer MP4 for editing if the video is suitable. Fall back to Matroska/PCM
+        # rather than re-encode video to satisfy the MP4 muxer.
+        compatible = meta.get("video_codec") in {"h264", "hevc", "mpeg4", "av1"}
+        ext = (".mp4" if compatible else ".mkv") if has_video else ".wav"
+        out = _output_path(out_dir / f"{path.name}.centered{ext}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fallback_reason = None
+        with tempfile.TemporaryDirectory(prefix=".jy-audio-", dir=out.parent) as work:
+            stream_map = ["-map", "0:v:0", "-c:v", "copy"] if has_video else ["-vn"]
+            common = ["-i", str(path), *stream_map, "-map", "0:a:0", "-af", _duplicate_channel(channel)]
+            staged = Path(work) / out.name
+            if ext == ".mp4":
+                try:
+                    _ffmpeg(ffmpeg, [*common, "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-movflags", "+faststart", str(staged)])
+                except RuntimeError as exc:
+                    fallback_reason = str(exc)
+                    ext = ".mkv"
+                    out = _output_path(out_dir / f"{path.name}.centered{ext}")
+                    staged = Path(work) / out.name
+            if ext != ".mp4":
+                _ffmpeg(ffmpeg, [*common, "-c:a", "pcm_s24le", str(staged)])
+            verified = _audio_meta(staged, ffprobe)
+            after = _inspect_channels(ffmpeg, staged, verified)
+            if (after["status"] != "stereo" or after["channel_gap_db"] is None
+                    or after["channel_gap_db"] > 0.2
+                    or (has_video and verified.get("video_codec") != meta.get("video_codec"))):
+                raise RuntimeError(f"Channel mirror did not verify for {path.name}.")
+            _publish_new_audio(staged, out)
+        return {**result, "fixed": True, "output": str(out), "video_stream_copied": has_video,
+                "audio_codec": verified["audio_codec"], "fallback_reason": fallback_reason, "after": after}
+
+    return _batch_audio(args, check)
+
+
+_VOICE_FILTER = (
+    "highpass=f=85,afftdn=nr=9,equalizer=f=220:t=q:w=1:g=-2,"
+    "equalizer=f=3200:t=q:w=1:g=2,"
+    "acompressor=threshold=0.125:ratio=2.4:attack=12:release=180"
+)
+_VOICE_TARGET = "loudnorm=I=-16:TP=-1.5:LRA=7"
+
+
+def _loudness_scan(ffmpeg: str, path: Path, prefilter: str = "") -> dict[str, Any]:
+    chain = f"{prefilter}," if prefilter else ""
+    log = _ffmpeg(ffmpeg, [
+        "-i", str(path), "-map", "0:a:0",
+        "-af", f"{chain}{_VOICE_TARGET}:dual_mono=true:print_format=json", "-f", "null", "-",
+    ], loglevel="info")
+    for match in reversed(list(re.finditer(r"\{[^{}]+\}", log, re.DOTALL))):
+        if '"input_i"' in match[0]:
+            raw = json.loads(match[0])
+            return {key: _finite_float(raw.get(key)) for key in
+                    ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")}
+    raise RuntimeError(f"FFmpeg did not return loudness metrics for {path.name}.")
+
+
+def _loudness_metrics(stats: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "integrated_lufs": stats["input_i"],
+        "lra_lu": stats["input_lra"],
+        "true_peak_dbtp": stats["input_tp"],
+    }
+
+
+def cmd_polish_voice(args: argparse.Namespace) -> int:
+    def polish(ffmpeg: str, ffprobe: str, path: Path, out_dir: Path | None) -> dict[str, Any]:
+        assert out_dir is not None
+        meta = _audio_meta(path, ffprobe)
+        preflight = _inspect_channels(ffmpeg, path, meta)
+        if preflight["status"] == "unsupported_channel_layout":
+            raise ValueError("Polish voice expects mono or stereo input; select/downmix other layouts explicitly.")
+        prefix = _duplicate_channel(preflight["strong_channel"] or "left") if (
+            preflight["status"] in ("mono", "mono_channel_mismatch")) else "aformat=channel_layouts=stereo"
+        pre = f"{prefix},{_VOICE_FILTER}"
+        before = _loudness_scan(ffmpeg, path)
+        measured = _loudness_scan(ffmpeg, path, pre)
+        if any(value is None for value in measured.values()):
+            raise ValueError("Audio is silent or too short for reliable integrated loudness.")
+        loudnorm = (
+            f"{_VOICE_TARGET}:linear=true:measured_I={measured['input_i']}:"
+            f"measured_LRA={measured['input_lra']}:measured_TP={measured['input_tp']}:"
+            f"measured_thresh={measured['input_thresh']}:offset={measured['target_offset']}"
+        )
+        # AAC can introduce reconstruction peaks; leave an extra half-dB of headroom.
+        codec = ["-c:a", "pcm_s24le"] if args.format == "wav" else ["-c:a", "aac", "-b:a", "256k"]
+        if args.format == "m4a":
+            loudnorm += ",volume=-0.5dB"
+        out = _output_path(out_dir / f"{path.name}.voice.{args.format}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".jy-audio-", dir=out.parent) as work:
+            staged = Path(work) / out.name
+            _ffmpeg(ffmpeg, [
+                "-i", str(path), "-map", "0:a:0", "-vn", "-af", f"{pre},{loudnorm}",
+                "-ar", "48000", "-ac", "2", *codec, str(staged),
+            ])
+            after = _loudness_scan(ffmpeg, staged)
+            if after["input_i"] is None or after["input_tp"] is None:
+                raise RuntimeError("Rendered voice has no measurable audio.")
+            _publish_new_audio(staged, out)
+        warnings = []
+        if abs(after["input_i"] + 16.0) > 1.0:
+            warnings.append("Measured voice did not land within 1 LU of -16 LUFS.")
+        if after["input_tp"] > -1.45:
+            warnings.append("Measured true peak exceeds -1.5 dBTP; inspect before using.")
+        return {
+            "output": str(out), "preflight": preflight,
+            "before": _loudness_metrics(before), "after": _loudness_metrics(after),
+            "target": {"integrated_lufs": -16.0, "lra_lu": 7.0, "true_peak_dbtp": -1.5},
+            "warnings": warnings,
+        }
+
+    return _batch_audio(args, polish)
+
+
+def _silence_spans(ffmpeg: str, path: Path, *, threshold: float, analysis_sec: float = 0.0) -> list[tuple[float, float]]:
+    cmd = ["-t", f"{analysis_sec:.3f}"] if analysis_sec > 0 else []
+    cmd += ["-i", str(path), "-map", "0:a:0"]
+    audio_filter = "asetpts=PTS-STARTPTS,"
+    cmd += ["-af", f"{audio_filter}silencedetect=n={threshold}dB:d=0.12", "-f", "null", "-"]
+    log = _ffmpeg(ffmpeg, cmd, loglevel="info")
+    start = None
+    spans = []
+    for edge, value in re.findall(r"silence_(start|end):\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", log):
+        if edge == "start":
+            start = float(value)
+        elif start is not None:
+            spans.append((max(0.0, start), max(0.0, float(value))))
+            start = None
+    return spans
+
+
+def _active_audio_bounds(ffmpeg: str, path: Path, duration: float, threshold: float) -> tuple[float, float]:
+    spans = _silence_spans(ffmpeg, path, threshold=threshold)
+    head = spans[0][1] if spans and spans[0][0] <= 0.02 else 0.0
+    tail = spans[-1][0] if spans and spans[-1][1] >= duration - 0.05 else duration
+    if tail - head < 0.001:
+        raise ValueError(f"No audible material above {threshold} dBFS in {path.name}.")
+    return max(0.0, head - 0.012), min(duration, tail + 0.03)
+
+
+def _decode_audio_slice(
+    ffmpeg: str, path: Path, start: float, seconds: float, rate: int = 8000,
+) -> array.array:
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", f"{start:.6f}", "-i", str(path),
+           "-t", f"{seconds:.6f}", "-map", "0:a:0",
+           "-ac", "2", "-ar", str(rate), "-f", "s16le", "-"]
+    p = subprocess.run(cmd, capture_output=True)
+    if p.returncode:
+        raise RuntimeError(f"Could not analyze audio energy: {p.stderr.decode('utf-8', errors='replace')[-700:]}")
+    samples = array.array("h")
+    samples.frombytes(p.stdout)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
+
+
+def _energy_db(samples: array.array, start: int = 0, end: int | None = None) -> float | None:
+    end = min(len(samples), len(samples) if end is None else end)
+    if end <= start:
+        return None
+    squared = sum(s * s for s in samples[start:end])
+    return 10.0 * math.log10(squared / (end - start) / (32768 ** 2)) if squared else None
+
+
+def _natural_music_tail(
+    ffmpeg: str, path: Path, source_sec: float, output_sec: float, fade: float, leading: float
+) -> tuple[float, float] | None:
+    """Choose a trailing phrase only if the final audible part actually has a measurable decay."""
+    available = min(20.0, source_sec - leading)
+    min_len = 10.0
+    max_len = min(available - 0.1, output_sec * 0.67, output_sec - fade - 0.2)
+    if max_len < min_len:
+        return None
+    start = source_sec - available
+    rate = 8000
+    samples = _decode_audio_slice(ffmpeg, path, start, available, rate)
+    # Measure both channels without summing: a wide stereo mix can cancel in mono.
+    sample_clock = rate * 2
+    step = sample_clock // 4
+    times = [(i / sample_clock, _energy_db(samples, i, i + step)) for i in range(0, len(samples), step)]
+    peak = max((db for _, db in times if db is not None), default=-math.inf)
+    if not math.isfinite(peak):
+        return None
+    active = [i for i, (_, db) in enumerate(times) if db is not None and db >= max(-50.0, peak - 30)]
+    if len(active) < 4:
+        return None
+    end_index = active[-1]
+    end = min(source_sec, start + times[end_index][0] + 0.33)
+    recent = [db for _, db in times[max(0, end_index - 2):end_index + 1] if db is not None]
+    if not recent or statistics.median(recent) > peak - 6.0:
+        return None  # Loud endings are not safe to represent as a natural resolution.
+    starts = []
+    for offset, level in times[:end_index]:
+        t = start + offset
+        if not min_len <= end - t <= max_len or level is None:
+            continue
+        future = [db for ts, db in times if offset <= ts <= offset + 0.75 and db is not None]
+        if future and level > peak - 27:
+            starts.append((statistics.mean(future), t))
+    return (min(starts)[1], end) if starts else None
+
+
+def _voice_ranges(specs: list[str], length: float) -> list[tuple[float, float]]:
+    bounds: list[tuple[float, float]] = []
+    for spec in specs:
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*", spec)
+        if not m:
+            raise ValueError(f"Unrecognized --voice range {spec!r}; use start-end seconds.")
+        a, b = map(float, m.groups())
+        if not 0 <= a < b <= length:
+            raise ValueError(f"Voice range {spec!r} must fit within --duration.")
+        bounds.append((a, b))
+    merged: list[tuple[float, float]] = []
+    for a, b in sorted(bounds):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _music_envelope(
+    ffmpeg: str, stem: Path, duration: float, windows: list[tuple[float, float]],
+    base_db: float, under_db: float, ramp: float, preserve_decay_after: float | None = None,
+) -> str:
+    """Build a smooth local, not fixed-attenuation, gain using measured program energy."""
+    # Decimation keeps memory and CPU bounded. Both channels contribute to energy.
+    rate = 4000
+    samples = _decode_audio_slice(ffmpeg, stem, 0.0, duration, rate)
+    # Avoid a huge parser expression on long programs and Windows argv-length limits.
+    # 48 knots is the maximum; short edits use roughly 2-second knots.
+    stride = max(2.0, duration / 46.0)
+    bins = max(1, math.ceil(duration / stride))
+    gains: list[float] = []
+    for i in range(bins):
+        t = min(duration, (i + 0.5) * stride)
+        level = _energy_db(samples, 2 * round(max(0.0, t - stride / 2) * rate),
+                           2 * round(min(duration, t + stride / 2) * rate))
+        gain = 0.0 if level is None else max(-50.0, min(14.0, base_db - level))
+        # Keep a genuine decrescendo; the gain should not counteract the source tail's fade.
+        if preserve_decay_after is not None and t >= preserve_decay_after and gains:
+            gain = min(gain, gains[-1])
+        gains.append(gain)
+
+    # Linear ramps between centers. FFmpeg uses regular expression evaluation per packet.
+    # The energy compensation is separate from timeline-exact duck windows.
+    adapt = f"{gains[-1]:.4f}"
+    for i in range(len(gains) - 2, -1, -1):
+        t0, t1 = (i + 0.5) * stride, (i + 1.5) * stride
+        adapt = (f"if(lt(t,{t1:.4f}),{gains[i]:.4f}+"
+                 f"({gains[i+1]-gains[i]:.4f})*clip((t-{t0:.4f})/{stride:.4f},0,1),{adapt})")
+    # Windows user-facing input is bounded only to keep FFmpeg argv portable.
+    if len(windows) > 30:
+        raise ValueError("At most 30 distinct voice windows are supported; merge nearby ranges.")
+    ducks = [
+        f"clip(min((t-{a-ramp:.4f})/{ramp:.4f},({b+ramp:.4f}-t)/{ramp:.4f}),0,1)"
+        for a, b in windows
+    ]
+    duck = "0"
+    for term in ducks:
+        duck = f"max({duck},{term})"
+    return f"volume='pow(10,({adapt}+({under_db-base_db:.4f})*{duck})/20)':eval=frame"
+
+
+def cmd_master_bgm(args: argparse.Namespace) -> int:
+    ffmpeg, ffprobe = _find_binary("ffmpeg"), _find_binary("ffprobe")
+    src = Path(args.input).expanduser().resolve(strict=True)
+    out = _output_path(args.output, extension=".wav")
+    length, start, ramp = args.duration, args.start, args.ramp
+    if not math.isfinite(length) or not 0.1 <= length <= 7200:
+        raise ValueError("--duration must be between 0.1 and 7200 seconds.")
+    if not math.isfinite(start) or start < 0 or not math.isfinite(ramp) or ramp < 0.05:
+        raise ValueError("--start must be nonnegative and --ramp at least 0.05.")
+    if not -55 <= args.under_db <= args.intro_db <= -8:
+        raise ValueError("Choose -55 <= --under-db <= --intro-db <= -8 (dBFS RMS).")
+    windows = _voice_ranges(args.voice, length)
+    meta = _audio_meta(src, ffprobe)
+    source_sec = meta["duration_sec"]
+    spans = _silence_spans(ffmpeg, src, threshold=-52.0, analysis_sec=min(35.0, source_sec))
+    lead = spans[0][1] if spans and spans[0][0] <= 0.02 else 0.0
+    if lead >= min(35.0, source_sec) - 0.03:
+        raise ValueError("No audible BGM found in the first 35 seconds.")
+    src_start = max(start, lead)
+    if src_start >= source_sec:
+        raise ValueError("BGM trim start is past source end.")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    crossfade = 3.25
+    tail = _natural_music_tail(ffmpeg, src, source_sec, length, crossfade, src_start) if args.natural_ending else None
+    if tail:
+        prefix_len = length - (tail[1] - tail[0]) + crossfade
+        # Avoid repeated phrases in the prefix unless looping was requested.
+        if not args.loop and src_start + prefix_len > tail[0]:
+            tail = None
+    if not tail and not args.loop and length > source_sec - src_start + 0.025:
+        raise ValueError("BGM is shorter than the requested duration; shorten it or explicitly pass --loop.")
+    warnings = []
+    if args.natural_ending and not tail:
+        warnings.append("No verified low-energy source tail fits this cut. Used a smooth fade, not a claimed natural ending.")
+    common = "aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS"
+    with tempfile.TemporaryDirectory(prefix=".jy-audio-", dir=out.parent) as work:
+        stem = Path(work) / "stem.wav"
+        staged = Path(work) / "publish" / out.name
+        staged.parent.mkdir()
+        cmd = ["-stream_loop", "-1"] if args.loop else []
+        cmd += ["-i", str(src)]
+        eq = (
+            "equalizer=f=900:t=q:w=1:g=-1.5,equalizer=f=2000:t=q:w=1:g=-3,"
+            "acompressor=threshold=0.125:ratio=2.1:attack=20:release=300"
+        )
+        if tail:
+            graph = (
+                f"[0:a:0]{common},asplit=2[p][t];"
+                f"[p]atrim=start={src_start:.6f}:duration={prefix_len:.6f},asetpts=PTS-STARTPTS[intro];"
+                f"[t]atrim=start={tail[0]:.6f}:end={tail[1]:.6f},asetpts=PTS-STARTPTS[tail];"
+                f"[intro][tail]acrossfade=d={crossfade}:c1=qsin:c2=qsin,{eq}[music]"
+            )
+            cmd += ["-filter_complex", graph, "-map", "[music]"]
+        else:
+            cmd += ["-map", "0:a:0", "-af", f"{common},atrim=start={src_start:.6f}:duration={length:.6f},asetpts=PTS-STARTPTS,{eq}"]
+        _ffmpeg(ffmpeg, [*cmd, "-t", f"{length:.6f}", "-vn", "-c:a", "pcm_s24le", str(stem)])
+        envelope = _music_envelope(
+            ffmpeg, stem, length, windows, args.intro_db, args.under_db, ramp,
+            preserve_decay_after=prefix_len if tail else None,
+        )
+        final_fade = min(length / 3, 0.22 if tail else 1.5)
+        fade_in = min(0.22, length / 4)
+        filters = (
+            f"{envelope},afade=t=in:d={fade_in:.6f},"
+            f"afade=t=out:st={length-final_fade:.6f}:d={final_fade:.6f},"
+            "alimiter=limit=0.501187:level=false:latency=true"
+        )
+        _ffmpeg(ffmpeg, ["-i", str(stem), "-af", filters, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s24le", str(staged)])
+        measured = _audio_meta(staged, ffprobe)
+        if abs(measured["duration_sec"] - length) > 0.05:
+            raise RuntimeError(f"Output has duration {measured['duration_sec']}s, expected {length}s.")
+        span_levels = [
+            {"start_sec": a, "end_sec": b, "rms_dbfs": _energy_db(
+                _decode_audio_slice(ffmpeg, staged, a, b-a, rate=4000))}
+            for a, b in windows
+        ]
+        if any(span["end_sec"] - span["start_sec"] > 1 and (
+            span["rms_dbfs"] is None or abs(span["rms_dbfs"] - args.under_db) > 3
+        ) for span in span_levels):
+            warnings.append("Some voice windows differ from the target by more than 3 dB; review the rendered mix.")
+        _publish_new_audio(staged, out)
+    return _emit({
+        "ok": True, "input": str(src), "output": str(out),
+        "duration_sec": measured["duration_sec"], "source_start_sec": round(src_start, 4),
+        "leading_silence_trim_sec": round(lead, 4),
+        "natural_ending": {"applied": bool(tail), "source_start_sec": tail[0] if tail else None,
+                           "source_end_sec": tail[1] if tail else None, "crossfade_sec": crossfade if tail else None},
+        "targets_rms_dbfs": {"intro": args.intro_db, "under_voice": args.under_db},
+        "voice_windows": span_levels, "warnings": warnings,
+    })
+
+
+def cmd_calibrate_sfx(args: argparse.Namespace) -> int:
+    if not 1 <= args.variants <= 8 or not -40 <= args.target_db <= -10:
+        raise ValueError("Use 1–8 variants and --target-db between -40 and -10 dBFS RMS.")
+    ffmpeg, ffprobe = _find_binary("ffmpeg"), _find_binary("ffprobe")
+    src = Path(args.input).expanduser().resolve(strict=True)
+    out = _output_path(args.output, extension=".wav")
+    duration = _audio_meta(src, ffprobe)["duration_sec"]
+    if duration > 600:
+        raise ValueError("An SFX input must be at most 10 minutes.")
+    start, end = _active_audio_bounds(ffmpeg, src, duration, -56.0)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    outputs = [out] + [_output_path(out.with_name(f"{out.stem}.v{i:02d}.wav")) for i in range(2, args.variants+1)]
+    results = []
+    with tempfile.TemporaryDirectory(prefix=".jy-audio-", dir=out.parent) as work:
+        stem = Path(work) / "normalized.wav"
+        publish_dir = Path(work) / "publish"
+        publish_dir.mkdir()
+        stage = []
+        _ffmpeg(ffmpeg, ["-i", str(src), "-map", "0:a:0", "-vn", "-af",
+                         f"asetpts=PTS-STARTPTS,atrim=start={start:.6f}:end={end:.6f},"
+                         "asetpts=PTS-STARTPTS,highpass=f=95,equalizer=f=250:t=q:w=1:g=-2",
+                         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s24le", str(stem)])
+        level = _energy_db(_decode_audio_slice(ffmpeg, stem, 0.0, end-start))
+        if level is None:
+            raise ValueError("Cannot calibrate silent SFX.")
+        gain = max(-45.0, min(24.0, args.target_db - level))
+        for i, dst in enumerate(outputs):
+            factor = 1.0 if i == 0 else 1.0 + (0.009 + i * 0.003) * (-1 if i % 2 else 1)
+            staged = publish_dir / dst.name
+            filters = (
+                f"asetrate={round(48000*factor)},aresample=48000,volume={gain:.4f}dB,"
+                "afade=t=in:d=0.006,areverse,afade=t=in:d=0.009,areverse,"
+                "alimiter=limit=0.562341:level=false:latency=true"
+            )
+            _ffmpeg(ffmpeg, ["-i", str(stem), "-af", filters, "-c:a", "pcm_s24le", str(staged)])
+            length = _audio_meta(staged, ffprobe)["duration_sec"]
+            measured = _energy_db(_decode_audio_slice(ffmpeg, staged, 0.0, length))
+            if measured is None:
+                raise RuntimeError("Rendered SFX is silent.")
+            results.append({"output": str(dst), "speed_ratio": factor, "duration_sec": length,
+                            "rms_dbfs": round(measured, 2)})
+            stage.append((staged, dst))
+        for staged, dst in stage:
+            _publish_new_audio(staged, dst)
+    return _emit({"ok": True, "input": str(src), "source_trim_sec": [start, end],
+                  "target_rms_dbfs": args.target_db, "variants": results})
+
+
 def _measure_signalstats(ffmpeg_bin: str, path: Path, samples_n: int, duration_sec: float) -> dict[str, Any]:
     fps_filter = f"fps={max(0.2, samples_n / max(duration_sec, 1.0)):.3f}" if duration_sec > 0 else "fps=1"
     cmd = [
@@ -781,6 +1328,18 @@ def _measure_signalstats(ffmpeg_bin: str, path: Path, samples_n: int, duration_s
 
 
 def cmd_audit_color(args: argparse.Namespace) -> int:
+    if getattr(args, "plan", None):
+        if args.inputs:
+            raise ValueError("Use either --plan or positional video inputs, not both.")
+        if not args.out_dir:
+            raise ValueError("--plan requires --out-dir for contact sheet and audit files.")
+        if __package__:
+            from .color_grade import cmd_plan_audit
+        else:
+            from color_grade import cmd_plan_audit
+        return cmd_plan_audit(args)
+    if not args.inputs:
+        raise ValueError("Provide video files or use --plan with --out-dir.")
     ffmpeg_bin = _find_binary("ffmpeg")
     ffprobe_bin = _find_binary("ffprobe")
     files = _collect_inputs(args.inputs, VIDEO_EXTS, recursive=not args.no_recursive)
@@ -1382,8 +1941,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_dk.add_argument("--loop", action="store_true", help="Loop source BGM if shorter than --duration.")
     p_dk.set_defaults(func=cmd_duck_bgm)
 
+
+    p_af = sub.add_parser("audio-preflight", help="Measure interview channel imbalance and optionally write a centered copy.")
+    p_af.add_argument("inputs", nargs="+", help="Audio/video files or directories; only the first audio stream is analyzed.")
+    p_af.add_argument("--fix", action="store_true", help="Mirror a strong channel when mismatch is flagged; never replace originals.")
+    p_af.add_argument("--out-dir", help="Required when fixing; video stream-copy to MP4/AAC when compatible, else MKV/PCM.")
+    p_af.add_argument("--no-recursive", action="store_true")
+    p_af.set_defaults(func=cmd_audio_preflight)
+
+    p_pv = sub.add_parser("polish-voice", help="Offline channel repair, mild denoise, EQ, compression and -16 LUFS normalization.")
+    p_pv.add_argument("inputs", nargs="+", help="One or more interview audio/video files or directories.")
+    p_pv.add_argument("--out-dir", required=True, help="Write 48 kHz stereo audio stems here; originals are never replaced.")
+    p_pv.add_argument("--format", choices=["wav", "m4a"], default="wav", help="24-bit PCM WAV or 256 kbps AAC in M4A.")
+    p_pv.add_argument("--no-recursive", action="store_true")
+    p_pv.set_defaults(func=cmd_polish_voice)
+
+    p_mb = sub.add_parser("master-bgm", help="Trim and master fresh BGM, adapt loudness under voice, optionally splice a quieter ending.")
+    p_mb.add_argument("input", help="Already selected source music.")
+    p_mb.add_argument("-o", "--output", required=True, help="New output WAV.")
+    p_mb.add_argument("--duration", type=float, required=True, help="Target edit duration seconds.")
+    p_mb.add_argument("--start", type=float, default=0.0, help="Optional source position; leading silence is always skipped.")
+    p_mb.add_argument("--voice", action="append", default=[], help="Voice window START-END in timeline seconds. Repeat for multiple windows.")
+    p_mb.add_argument("--intro-db", type=float, default=-19.0, help="Non-voice target (dBFS RMS).")
+    p_mb.add_argument("--under-db", type=float, default=-32.0, help="Voice-window target (dBFS RMS).")
+    p_mb.add_argument("--ramp", type=float, default=0.45, help="Seconds of duck ramp before and after voice.")
+    p_mb.add_argument("--natural-ending", action="store_true", help="Crossfade a detected quieter source ending; report fallback if none fits.")
+    p_mb.add_argument("--loop", action="store_true", help="Explicitly allow repeated music if source is shorter than the edit.")
+    p_mb.set_defaults(func=cmd_master_bgm)
+
+    p_sf = sub.add_parser("calibrate-sfx", help="Trim, EQ, level and limit a supplied sound effect offline.")
+    p_sf.add_argument("input", help="Licensed SFX file; no provider/API or download is used.")
+    p_sf.add_argument("-o", "--output", required=True, help="New WAV destination.")
+    p_sf.add_argument("--target-db", type=float, default=-24.0, help="Target dBFS RMS across both channels.")
+    p_sf.add_argument("--variants", type=int, default=1, help="Produce 1–8 subtly different versions for repeated cuts.")
+    p_sf.set_defaults(func=cmd_calibrate_sfx)
+
     p_ac = sub.add_parser("audit-color", help="Audit luma/saturation across clips and suggest native color offsets.")
-    p_ac.add_argument("inputs", nargs="+", help="Video file(s) or directory.")
+    p_ac.add_argument("inputs", nargs="*", help="Video file(s) or directory; omit with --plan.")
+    p_ac.add_argument("--plan", help="Instead audit only the source ranges used by this JSON edit plan.")
+    p_ac.add_argument("--out-dir", help="Required with --plan; a separate output directory for the audit artifacts.")
     p_ac.add_argument("--samples", type=int, default=6, help="Frames sampled per clip (default: 6).")
     p_ac.add_argument("--target-y", type=float, default=0.0, help="Target YAVG reference (0 = auto median across clips).")
     p_ac.add_argument("--no-recursive", action="store_true")

@@ -87,6 +87,7 @@ def _compute_shots(track: dict[str, Any], plan: dict[str, Any]) -> list[dict[str
                 "file_name": resolved.name if resolved else None,
                 "src_start_sec": float(seg.get("src_start", 0.0)),
                 "speed": float(seg.get("speed", 1.0)),
+                "volume": float(seg.get("volume", 1.0)),
                 "color_profile": seg.get("color_profile"),
                 "transition": seg.get("transition"),
                 "leader": seg.get("leader"),
@@ -284,6 +285,7 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
 
 def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
     import media_tools
+    from decision_screener import slowmo_hint
 
     plan_path, plan = _load_plan(args.plan)
     track = _find_video_track(plan, args.track)
@@ -324,7 +326,13 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
         if not meta.get("ok") or not meta.get("has_video"):
             continue
         dur = float(meta.get("duration_sec") or 0.0)
-        if dur < needed_dur + 0.05:
+        slowmo = slowmo_hint(meta.get("fps"), plan.get("fps", 30))
+        prefer_slowmo = getattr(args, "prefer_slowmo", False)
+        # Never retime audible interview audio or override a deliberate retime in the plan.
+        use_slowmo = prefer_slowmo and slowmo["can_slowmo"] and target["volume"] <= 0 and target["speed"] == 1.0
+        candidate_speed = slowmo["suggested_slowmo_speed"] if use_slowmo else target["speed"]
+        need = target["duration_sec"] * candidate_speed
+        if dur < need + 0.05:
             continue
         is_used = fp_str in used_paths
         if is_used and not args.include_used:
@@ -340,8 +348,8 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
             score += 40.0
         if w >= target_w and h >= target_h:
             score += 15.0
-        headroom = dur - needed_dur
-        score += min(20.0, headroom * 2.0)
+        headroom = dur - need
+        score += min(20.0, headroom * 2.0) + (6.0 if use_slowmo else 0.0)
 
         rec_start = round(min(1.0, max(0.0, headroom * 0.25)), 2)
         candidates.append(
@@ -353,10 +361,14 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
                 "duration_sec": dur,
                 "resolution": f"{w}x{h}",
                 "fps": meta.get("fps", 0.0),
+                **slowmo,
+                "recommended_playback_speed": candidate_speed,
+                "required_src_duration_sec": round(need, 3),
                 "recommended_src_start_sec": rec_start,
                 "replace_cmd": (
                     f"python scripts/plan_tools.py replace-shot --plan \"{plan_path}\" "
-                    f"--index {target_idx} --new-src \"{fp_str}\" --src-start {rec_start} --build"
+                    f"--index {target_idx} --new-src \"{fp_str}\" --src-start {rec_start}"
+                    + (f" --speed {candidate_speed}" if use_slowmo else "") + " --build"
                 ),
             }
         )
@@ -434,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--at", type=float, default=None, help="Timeline timestamp in seconds.")
     p_sg.add_argument("--pool", action="append", default=[], help="Footage directory or file(s) to search (default: plan.media_root).")
     p_sg.add_argument("--top", type=int, default=5, help="Max candidate recommendations (default: 5).")
+    p_sg.add_argument("--prefer-slowmo", action="store_true", help="Recommend ~0.6x playback on eligible high-FPS replacements for muted, unretimed B-roll.")
     p_sg.add_argument("--include-used", action="store_true", help="Also include clips already used elsewhere in the timeline.")
     p_sg.add_argument("--contact-sheet", help="Optional PNG path to render a side-by-side contact sheet of top candidates.")
     p_sg.add_argument("--no-recursive", action="store_true")

@@ -130,8 +130,8 @@ class TestWordArtAndCacheDiscovery(unittest.TestCase):
                 "fps": 30,
                 "text_styles": {
                     "hero": {
-                        "font": "台北黑体_Bold",
-                        "size": 12.0,
+                        "font": "HarmonyOS_Sans_SC_Bold",
+                        "size": 8.0,  # Hold the unrelated word-art fixture inside the title-safe area.
                         "bold": True,
                         "word_art": {
                             "id": "7405917902894927114",
@@ -139,7 +139,7 @@ class TestWordArtAndCacheDiscovery(unittest.TestCase):
                         },
                     },
                     "box_warn": {
-                        "font": "台北黑体_Bold",
+                        "font": "HarmonyOS_Sans_SC_Bold",
                         "size": 8.0,
                         "background": {"color": "#000000", "alpha": 0.8},
                     },
