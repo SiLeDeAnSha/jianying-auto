@@ -17,6 +17,7 @@ from fractions import Fraction
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -231,6 +232,17 @@ def _plan_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
+def _next_draft_name(name: Any) -> str:
+    """Use a version prefix for a newly generated draft, without appending stylistic suffixes."""
+    title = str(name or "").strip() or "draft"
+    prefix = re.match(r"^v([0-9]+)_", title, flags=re.IGNORECASE)
+    if prefix is not None:
+        version = int(prefix[1]) + 1
+        title = title[prefix.end():].strip() or "draft"
+        return f"v{version}_{title}"
+    return f"v2_{title}"
+
+
 def cmd_replace_shot(args: argparse.Namespace) -> int:
     import media_tools
 
@@ -349,7 +361,7 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
     if args.new_draft_name:
         plan["draft_name"] = args.new_draft_name
     elif args.build and not args.allow_replace:
-        plan["draft_name"] = f"{plan.get('draft_name', 'draft')}_swap{target_idx}"
+        plan["draft_name"] = _next_draft_name(plan.get("draft_name"))
 
     out_plan_path = Path(args.output).expanduser().resolve() if args.output else plan_path
     if out_plan_path.parent != plan_path.parent:
@@ -564,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--volume", type=float, default=None, help="Optional replacement clip volume.")
     p_rp.add_argument("--reset-clip", action="store_true", help="Clear previous crop/scale/zoom keyframes on the replaced shot.")
     p_rp.add_argument("-o", "--output", help="Write updated plan to a new JSON path (default: overwrite input plan).")
-    p_rp.add_argument("--new-draft-name", help="Set a new draft_name for the rebuilt draft.")
+    p_rp.add_argument("--new-draft-name", help="Explicit draft_name; overrides the automatic v<N>_ prefix increment on a new build.")
     p_rp.add_argument("--build", action="store_true", help="Immediately invoke build_from_plan.py after replacing.")
     p_rp.add_argument("--root", help="Optional draft root passed through to build_from_plan.py.")
     p_rp.add_argument("--allow-replace", action="store_true", help="Allow build_from_plan.py to replace existing draft folder.")

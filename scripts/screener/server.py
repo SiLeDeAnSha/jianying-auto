@@ -68,16 +68,19 @@ def _list_runs(runs_root: Path) -> list[dict[str, Any]]:
     return runs
 
 def _find_proxy_for_item(item: dict[str, Any], run_dir: Path) -> Path | None:
-    pp = item.get("proxy_path")
-    if pp and Path(pp).exists():
-        return Path(pp)
-    cache_dir = run_dir / ".proxy_cache"
-    if cache_dir.exists() and item.get("abs_path"):
-        stem = Path(item["abs_path"]).stem
-        matches = sorted(cache_dir.glob(f"{stem}_*.mp4"))
-        if matches:
-            return matches[0]
+    """Use only the stored exact path, optionally rebased to a relocated run."""
+    raw = item.get("proxy_path")
+    if not raw:
+        return None
+    path = Path(raw)
+    if path.is_file():
+        return path
+    if path.parent.name == ".proxy_cache" and re.search(r"_[a-f0-9]{24}\.mp4$", path.name):
+        relocated = run_dir / ".proxy_cache" / path.name
+        if relocated.is_file():
+            return relocated
     return None
+
 
 def create_webui_server(
     runs_root: Path,
@@ -282,7 +285,10 @@ def create_webui_server(
                     self.send_error(404, "Clip not found")
                     return
                 if mode == "proxy":
-                    vp = _find_proxy_for_item(target, run_dir) or Path(target["abs_path"])
+                    vp = _find_proxy_for_item(target, run_dir)
+                    if vp is None:
+                        self.send_error(404, "Exact proxy not found; select the original clip")
+                        return
                 else:
                     vp = Path(target["abs_path"])
                 self._stream_file(vp, "video/mp4")

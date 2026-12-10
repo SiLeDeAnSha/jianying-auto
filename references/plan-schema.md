@@ -19,14 +19,14 @@ python scripts/build_from_plan.py --plan plan.json
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `draft_name` | string | Yes | Target folder name under JianYing draft root (`allow_replace=False` by default). |
+| `draft_name` | string | Yes | Target folder name under JianYing draft root (`allow_replace=False` by default); for a new draft use a short title prefixed with `v<N>_`, such as `v1_荣县职高AI`. |
 | `editorial_preset` | string | No | `documentary`, `government_interview`, or `education_feature`; opts into the interview guardrails below. |
 | `width`, `height`, `fps` | int | No | Defaults: `1920`, `1080`, `30`. |
 | `media_root` | string | No | Base directory prepended to relative paths in `media` / `segments[].src`. |
 | `media` | object | No | Alias dictionary `{"clipA": "subdir/clipA.mp4"}` referenced by segment `src`. |
 | `color_profiles` | object | No | Reusable native color presets: `{brightness, contrast, saturation, filter, filter_intensity}`. |
 | `text_styles` | object | No | Reusable text presets: `{font, size, bold, color, align, auto_wrapping, max_line_width, word_art, border, shadow, background, allow_background, letter_spacing, optical_center_punct, anim_in, anim_out, anim_in_dur, anim_out_dur, anim_dur, anim_loop}`. |
-| `subtitles_srt` | string \| object | No | Optional `.srt` file auto-converted into a `text` track (`{"path": "sub.srt", "track": "Subtitles", "style": "subtitle", "pos": [0.0, -0.78]}`). |
+| `subtitles_srt` | string \| object | No | Optional `.srt` file auto-converted into a `text` track with authored cue line breaks preserved (`{"path": "sub.srt", "track": "Subtitles", "style": "subtitle", "pos": [0.0, -0.78]}`). |
 | `subtitle_rules` | object | No | Automatic glossary typo fixing + single-line anti-wrap engine (see below). |
 | `lower_third` | object \| array | No | Render an aligned transparent PNG card with name and role. |
 | `allow_tw_punct`, `allow_text_overlap` | boolean | No | Explicit exceptions for legacy regional punctuation or intentional text overlap. |
@@ -134,6 +134,9 @@ Enforces strict official protocol ordering and verbatim name/title accuracy (tem
 ## Single-Shot Hot-Swap (`scripts/plan_tools.py`)
 
 When a reviewer asks to replace one shot without rebuilding the whole plan manually: provide a fresh `-o` path, let the tool verify media fits the placed duration after rate adjustment, and publish the new plan only if an explicitly requested draft build succeeds.
+
+New draft names start with `v<N>_` and use a short, natural title. Prefer `v1_荣县职高AI` → `v2_荣县职高AI`; avoid appendages such as「精修终版」「含打字音效」「电影纪录片版」.
+When `replace-shot --build` makes a new draft, the default advances an existing prefix or adds `v2_` to an unversioned title. It does not append `_swap<N>`. A plan-only swap or an explicitly replacing build keeps the existing name unless `--new-draft-name` is supplied, which always wins. Existing explicit plan names remain valid; the convention does not rename saved drafts or block dry runs.
 ```bash
 python scripts/plan_tools.py list-shots --plan plan.json
 python scripts/plan_tools.py suggest-alternatives --plan plan.json --at 10.0 --pool ./footage --contact-sheet alts.png

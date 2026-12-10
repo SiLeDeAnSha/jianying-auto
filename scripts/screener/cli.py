@@ -40,7 +40,13 @@ from .server import (
     cmd_serve,
 )
 
-from .runner import NO_NEW_RESULTS, ScanSettings, run_screening, write_catalog_updates
+from .runner import (
+    NO_NEW_RESULTS,
+    ReportPublicationError,
+    ScanSettings,
+    run_screening,
+    write_catalog_updates,
+)
 
 def cmd_screen(args: argparse.Namespace) -> int:
     rubric = load_rubric(args.rubric, args.addon)
@@ -345,4 +351,8 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ReportPublicationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2

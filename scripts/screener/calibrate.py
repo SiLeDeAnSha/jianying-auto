@@ -14,6 +14,8 @@ else:
     from jy_core import draft_io
 from .api_proxy import (
     VIDEO_EXTS,
+    _FFMPEG_SEM,
+    _resume_tasks,
     evaluate_task,
     probe_video_meta,
 )
@@ -31,6 +33,9 @@ from .rubric import (
     slowmo_hint,
     stretch_score_1_5,
 )
+
+from .runner import ScanSettings, run_screening
+
 
 def build_catalog_updates(
     items: list[dict[str, Any]],
@@ -249,58 +254,39 @@ def screen_catalog_clips(
     if not tasks:
         return {"ok": False, "error": "No existing video clips to screen."}
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    raw_json_path = out_dir / "raw_decisions.json"
-    cache_dir = out_dir / ".proxy_cache"
-    thumb_dir = out_dir / "thumbs"
+    counts = {"pending": 0, "reused": 0}
 
-    existing: dict[str, dict[str, Any]] = {}
-    if resume and raw_json_path.exists():
-        try:
-            old = json.loads(raw_json_path.read_text(encoding="utf-8-sig"))
-            for it in old.get("items") or []:
-                existing[it["clip_id"]] = it
-        except Exception:
-            pass
+    def started(_total: int, pending: int, cached: int) -> None:
+        counts["pending"] = pending
+        counts["reused"] = cached
 
-    to_run = [t for t in tasks if t["clip_id"] not in existing]
-    items: list[dict[str, Any]] = [
-        {**existing[t["clip_id"]], **slowmo_hint(t.get("src_fps"), t.get("timeline_fps", 30)),
-         "tags": t.get("tags") or existing[t["clip_id"]].get("tags") or []}
-        for t in tasks if t["clip_id"] in existing
-    ]
-    errors: list[dict[str, str]] = []
-    api_questions = build_api_questions(rubric)
+    def ignore_progress(*_args: Any) -> None:
+        pass
 
-    t0 = time.perf_counter()
-    if to_run:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            fmap = {
-                pool.submit(
-                    evaluate_task,
-                    t,
-                    api_key,
-                    api_questions,
-                    rubric,
-                    cache_dir,
-                    thumb_dir,
-                    ffmpeg_bin,
-                    ffprobe_bin,
-                    resolution,
-                    fps,
-                ): t
-                for t in to_run
-            }
-            for fut in concurrent.futures.as_completed(fmap):
-                t = fmap[fut]
-                try:
-                    items.append(fut.result())
-                except Exception as exc:
-                    errors.append({"clip_id": t["clip_id"], "error": str(exc)})
+    def evaluate_catalog(task, key, questions, active_rubric, cache_dir, thumb_dir,
+                         ffmpeg, ffprobe, resolution_value, fps_value, *_settings):
+        # Keep the public adapter's historical evaluator call shape and defaults.
+        return evaluate_task(task, key, questions, active_rubric, cache_dir, thumb_dir,
+                             ffmpeg, ffprobe, resolution_value, fps_value)
 
-    wall_sec = round(time.perf_counter() - t0, 2)
-    source_dir = ", ".join(catalog.get("sources") or [])
-    raw_p, csv_p, html_p = export_artifacts(items, rubric, preset_name, out_dir, source_dir)
+    result = run_screening(
+        tasks=tasks, api_key=api_key, rubric=rubric, questions=build_api_questions(rubric),
+        preset=preset_name, out_dir=out_dir, source_label=", ".join(catalog.get("sources") or []),
+        settings=ScanSettings(
+            workers=workers, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin, resolution=resolution,
+            fps=float(fps), max_height=480, low_spec=False, ffmpeg_threads=0,
+            ffmpeg_semaphore=_FFMPEG_SEM, allow_resume=resume,
+        ),
+        resume=_resume_tasks, evaluate=evaluate_catalog, publish=export_artifacts,
+        on_start=started, on_success=ignore_progress, on_failure=ignore_progress,
+        # Historically this entry point publishes once at completion.
+        should_checkpoint=lambda *_args: False,
+        executor_api=concurrent.futures, clock=time.perf_counter,
+    )
+    items, errors = result.items, result.errors
+    raw_p, csv_p, html_p = result.artifacts or (
+        out_dir / "raw_decisions.json", out_dir / f"ranking_{preset_name}.csv", out_dir / "review.html",
+    )
     merge_stats = apply_decisions_to_catalog(
         catalog, items, rubric, preset_name, auto_exclude_d=auto_exclude_d, overwrite_manual=overwrite_manual
     )
@@ -310,11 +296,11 @@ def screen_catalog_clips(
     return {
         "ok": len(errors) == 0,
         "preset": preset_name,
-        "evaluated_now": len(to_run) - len(errors),
-        "reused_cache": len(tasks) - len(to_run),
+        "evaluated_now": counts["pending"] - len(errors),
+        "reused_cache": counts["reused"],
         "failed_count": len(errors),
         "errors": errors[:10],
-        "wall_sec": wall_sec,
+        "wall_sec": result.wall_seconds,
         "total_input_tokens": tot_tokens,
         "total_output_tokens": 0,
         "est_cost_usd": tot_cost,

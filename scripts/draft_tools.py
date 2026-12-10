@@ -883,7 +883,11 @@ def cmd_pack_draft(args: argparse.Namespace) -> int:
                     all_source_paths.add(p)
         unique_paths = sorted(all_source_paths)
         path_map: dict[str, str] = {}
-        used_names: set[str] = set()
+        # Bundles can move from a case-sensitive filesystem to macOS/Windows.
+        # Preserve any media already staged, and let originals keep their names
+        # ahead of names generated for collisions.
+        used_names = {fp.name.casefold() for fp in media_dir.iterdir()}
+        reserved_names = {Path(source).name.casefold() for source in unique_paths}
         copied_bytes = 0
         missing_sources: list[str] = []
         manifest_media: list[dict[str, Any]] = []
@@ -894,10 +898,15 @@ def cmd_pack_draft(args: argparse.Namespace) -> int:
                 missing_sources.append(old_p)
                 continue
             base_name = src_file.name
-            if base_name in used_names:
+            if base_name.casefold() in used_names:
                 short_h = hashlib.md5(old_p.encode("utf-8")).hexdigest()[:6]
-                base_name = f"{src_file.stem}_{short_h}{src_file.suffix}"
-            used_names.add(base_name)
+                stem = f"{src_file.stem}_{short_h}"
+                base_name = f"{stem}{src_file.suffix}"
+                suffix_number = 2
+                while base_name.casefold() in used_names or base_name.casefold() in reserved_names:
+                    base_name = f"{stem}_{suffix_number}{src_file.suffix}"
+                    suffix_number += 1
+            used_names.add(base_name.casefold())
 
             local_dst = media_dir / base_name
             if args.mode == "copy":

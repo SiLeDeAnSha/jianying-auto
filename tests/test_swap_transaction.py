@@ -165,6 +165,53 @@ class TestSwapTransaction(unittest.TestCase):
         self.assertFalse(list(self.base.rglob(".plan_swap_*")))
 
 
+    def test_new_build_increments_version_prefix_or_adds_v2(self):
+        for i, (before, expected) in enumerate((
+            ("v1_合成样片", "v2_合成样片"), ("v9_合成样片", "v10_合成样片"), ("未编号样片", "v2_未编号样片"),
+        )):
+            with self.subTest(name=before):
+                self.plan["draft_name"] = before
+                self.write_plan()
+                dest = self.base / f"output_{i}.json"
+                proc, report = self.swap("--build", "--auto-fit-speed", "--output", str(dest))
+                self.assertEqual(proc.returncode, 0, report)
+                self.assertEqual(report["draft_name"], expected)
+                self.assertEqual(report["build"]["draft_name"], expected)
+                self.assertEqual(json.loads(dest.read_text(encoding="utf-8"))["draft_name"], expected)
+                self.assertTrue((self.draft_root / expected / "draft_content.json").is_file())
+                self.assert_plan_unchanged()
+
+    def test_plan_only_or_allow_replace_do_not_rename_and_explicit_override_wins(self):
+        self.plan["draft_name"] = "v1_合成样片"
+        self.write_plan()
+        for i, (flags, expected) in enumerate((
+            ([], "v1_合成样片"),
+            (["--build", "--allow-replace"], "v1_合成样片"),
+            (["--build", "--new-draft-name", "人工指定旧式名称"], "人工指定旧式名称"),
+        )):
+            with self.subTest(flags=flags):
+                dest = self.base / f"override_{i}.json"
+                proc, report = self.swap("--auto-fit-speed", "--output", str(dest), *flags)
+                self.assertEqual(proc.returncode, 0, report)
+                self.assertEqual(report["draft_name"], expected)
+                self.assertEqual(json.loads(dest.read_text(encoding="utf-8"))["draft_name"], expected)
+                self.assert_plan_unchanged()
+
+    def test_auto_version_never_overwrites_existing_draft(self):
+        self.plan["draft_name"] = "v1_合成样片"
+        self.write_plan()
+        existing = self.draft_root / "v2_合成样片"
+        existing.mkdir(parents=True)
+        marker = existing / "existing.txt"
+        marker.write_text("existing", encoding="utf-8")
+        dest = self.base / "not published.json"
+        proc, report = self.swap("--build", "--auto-fit-speed", "--output", str(dest))
+        self.assertNotEqual(proc.returncode, 0, report)
+        self.assertIn("refusing to overwrite", report["error"])
+        self.assertEqual(marker.read_text(encoding="utf-8"), "existing")
+        self.assertFalse(dest.exists())
+        self.assert_plan_unchanged()
+
     def test_at_an_exact_shared_boundary_picks_next_shot(self):
         proc, payload = self.swap("--at", "2.250001", "--auto-fit-speed", index=None)
         self.assertEqual(proc.returncode, 0, payload)

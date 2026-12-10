@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import time
 from typing import Callable, Iterator, TextIO
 
@@ -51,6 +52,61 @@ def staged_text(
 def publish_staged_file(staged: Path, target: Path) -> None:
     """Replace a file only after its caller-specific checks have passed."""
     os.replace(staged, target)
+
+
+_publish_files_lock = threading.Lock()
+
+
+def publish_staged_files(files: list[tuple[Path, Path]]) -> None:
+    """Replace sibling files individually, restoring the old set on a publish error.
+
+    Callers must finish preparing every file before calling this function.
+    The final item may be a commit marker for readers (e.g. the resume JSON).
+    Multiple filesystem names cannot be swapped in a single atomic operation.
+    """
+    if not files:
+        return
+    parents = {target.parent.resolve() for _, target in files}
+    if len(parents) != 1 or len({target for _, target in files}) != len(files):
+        raise ValueError("Batch targets must be distinct siblings")
+    with _publish_files_lock:
+        backup_dir = create_staging_dir(parents.pop(), prefix=".jy-rollback-")
+        originals: dict[Path, Path | None] = {}
+        published: list[Path] = []
+        keep_backup = False
+        try:
+            for i, (_staged, target) in enumerate(files):
+                old = backup_dir / str(i)
+                try:
+                    shutil.copy2(target, old, follow_symlinks=False)
+                except FileNotFoundError:
+                    originals[target] = None
+                else:
+                    originals[target] = old
+            for staged, target in files:
+                publish_staged_file(staged, target)
+                published.append(target)
+        except BaseException as exc:
+            rollback_errors = []
+            for target in reversed(published):
+                old = originals[target]
+                try:
+                    if old is None:
+                        target.unlink()
+                    else:
+                        publish_staged_file(old, target)
+                except OSError as restore_error:
+                    rollback_errors.append(f"{target.name}: {restore_error}")
+            if rollback_errors:
+                keep_backup = True
+                raise RuntimeError(
+                    f"Publication failed ({exc}); incomplete rollback ({'; '.join(rollback_errors)}). "
+                    f"Remaining backups: {backup_dir}"
+                ) from exc
+            raise
+        finally:
+            if not keep_backup:
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def atomic_write_text(target: Path, payload: str, *, staging_path: Path | None = None) -> None:

@@ -89,8 +89,11 @@ def check_cjk_punctuation_font(text: str, font: str, label: str, allow_tw_punct:
         )
 
 
-def parse_srt_text(raw: str) -> list[dict[str, Any]]:
-    blocks = re.split(r"\r?\n\r?\n+", raw.strip())
+def parse_srt_text(raw: str, *, preserve_line_breaks: bool = False) -> list[dict[str, Any]]:
+    """Parse timed cues; proofreading flattens each cue, while draft imports keep authored line breaks."""
+    join_lines = "\n" if preserve_line_breaks else " "
+    # Editors may leave spaces or tabs on the otherwise blank line between cues.
+    blocks = re.split(r"\r?\n(?:[ \t]*\r?\n)+", raw.strip())
     items: list[dict[str, Any]] = []
     ts_re = re.compile(
         r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
@@ -108,7 +111,7 @@ def parse_srt_text(raw: str) -> list[dict[str, Any]]:
         h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
         start = int(h1) * 3600 + int(m1) * 60 + int(s1) + int(ms1.ljust(3, "0")) / 1000.0
         end = int(h2) * 3600 + int(m2) * 60 + int(s2) + int(ms2.ljust(3, "0")) / 1000.0
-        body = " ".join(lines[ts_idx + 1 :]).strip()
+        body = join_lines.join(lines[ts_idx + 1 :]).strip()
         if body and end > start:
             items.append({"text": body, "start": round(start, 3), "duration": round(end - start, 3)})
     return items

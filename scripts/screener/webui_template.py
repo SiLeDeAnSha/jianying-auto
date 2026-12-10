@@ -487,7 +487,7 @@ function videoUrl(item, mode) {
   if (IS_SERVER && currentRunName) {
     return `/api/video?run=${encodeURIComponent(currentRunName)}&clip_id=${encodeURIComponent(item.clip_id)}&mode=${mode}`;
   }
-  const p = (mode === 'proxy' && item.proxy_path) ? item.proxy_path : item.abs_path;
+  const p = mode === 'proxy' ? item.proxy_path : item.abs_path;
   return 'file://' + encodeURI(p);
 }
 
@@ -669,8 +669,16 @@ function loadModalVideo(item, mode) {
     if (modalVideoMode === 'orig') {
       showToast('原片编码（如 10-bit HEVC）当前浏览器无法直解，已自动切换为 H.264 轻量代理播放');
       loadModalVideo(item, 'proxy');
+    } else {
+      showToast('这段的精确代理不可用，请切回原片或重新生成代理');
     }
   };
+  if (mode === 'proxy' && !item.proxy_path) {
+    vid.removeAttribute('src');
+    vid.load();
+    showToast('这段没有精确代理，请切回原片或重新生成代理');
+    return;
+  }
   vid.src = videoUrl(item, mode);
   if (item.start_sec && mode === 'orig') {
     vid.onloadedmetadata = () => { vid.currentTime = Number(item.start_sec); vid.play().catch(()=>{}); };

@@ -27,12 +27,12 @@ from typing import Any
 if __package__:
     from .interview_rules import validate_interview_plan
     from .jy_core import fs_atomic
-    from .subtitle_tools import check_cjk_punctuation_font, visual_width
+    from .subtitle_tools import check_cjk_punctuation_font, parse_srt_text, visual_width
     from .title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
 else:
     from interview_rules import validate_interview_plan
     from jy_core import fs_atomic
-    from subtitle_tools import check_cjk_punctuation_font, visual_width
+    from subtitle_tools import check_cjk_punctuation_font, parse_srt_text, visual_width
     from title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
 
 IS_WIN = sys.platform == "win32"
@@ -59,7 +59,7 @@ FREE_COMMERCIAL_FONT_KEYWORDS = (
 )
 
 EXAMPLE_SCHEMA: dict[str, Any] = {
-    "draft_name": "示例项目_30秒精剪版",
+    "draft_name": "v1_示例项目",
     "width": 1920,
     "height": 1080,
     "fps": 30,
@@ -359,29 +359,7 @@ def _resolve_media_path(src: str, media_map: dict[str, str], media_root: Path | 
 
 
 def _parse_srt(srt_path: Path) -> list[dict[str, Any]]:
-    text = srt_path.read_text(encoding="utf-8-sig")
-    blocks = re.split(r"\r?\n\r?\n+", text.strip())
-    items: list[dict[str, Any]] = []
-    ts_re = re.compile(
-        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
-    )
-    for blk in blocks:
-        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
-        if len(lines) < 2:
-            continue
-        ts_idx = 0 if ts_re.search(lines[0]) else 1
-        if ts_idx >= len(lines):
-            continue
-        m = ts_re.search(lines[ts_idx])
-        if not m:
-            continue
-        h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
-        start = int(h1) * 3600 + int(m1) * 60 + int(s1) + int(ms1.ljust(3, "0")) / 1000.0
-        end = int(h2) * 3600 + int(m2) * 60 + int(s2) + int(ms2.ljust(3, "0")) / 1000.0
-        body = "\n".join(lines[ts_idx + 1 :]).strip()
-        if body and end > start:
-            items.append({"text": body, "start": round(start, 3), "duration": round(end - start, 3)})
-    return items
+    return parse_srt_text(srt_path.read_text(encoding="utf-8-sig"), preserve_line_breaks=True)
 
 
 def _build_clip_settings(draft_mod: Any, cfg: dict[str, Any] | None, pos: list[float] | None = None) -> Any | None:

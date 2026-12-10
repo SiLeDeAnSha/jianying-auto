@@ -4,14 +4,30 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
+
+if '.' in __package__:
+    from ..jy_core import fs_atomic
+else:
+    from jy_core import fs_atomic
 from .rubric import (
     compute_preset_score,
 )
 from .webui_template import (
     DEFAULT_REVIEW_HTML_TEMPLATE,
 )
+
+_CSV_FIELDS = (
+    'tier', 'score_100', 'catalog_id', 'file', 'segment', 'duration_sec', 'size_mb',
+    'shot_scale', 'camera_motion', 'subject_role', 'lighting_env', 'visual_aesthetics_1_5',
+    'action_energy_1_5', 'hook_potential_1_5', 'overall_usability_1_5', 'p_blur', 'p_shaky',
+    'p_bad_exposure', 'p_dead', 'p_obstruction', 'p_speech', 'p_speech_ng', 'p_atmosphere',
+    'p_establishing', 'p_privacy', 'veto_reasons', 'detail_review', 'src_fps', 'can_slowmo',
+    'suggested_slowmo_speed', 'input_tokens', 'est_cost_usd', 'abs_path',
+)
+
 
 def export_artifacts(
     items: list[dict[str, Any]],
@@ -37,7 +53,6 @@ def export_artifacts(
         "rubric": rubric,
         "items": [it for it, _ in scored],
     }
-    raw_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     qmeta = rubric["questions"]
     rows = []
@@ -87,14 +102,17 @@ def export_artifacts(
                 "abs_path": it["abs_path"],
             }
         )
-    if rows:
-        with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
-
     tpl = template_path.read_text(encoding="utf-8") if (template_path and template_path.exists()) else DEFAULT_REVIEW_HTML_TEMPLATE
     data_js = json.dumps(payload, ensure_ascii=False).replace("</script>", "<\\/script>")
-    html_path.write_text(tpl.replace("__EMBEDDED_DATA__", data_js), encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix=".jy-reports-", dir=out_dir) as tmp:
+        stage = Path(tmp)
+        raw_stage, csv_stage, html_stage = (stage / p.name for p in (raw_json, csv_path, html_path))
+        raw_stage.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        with csv_stage.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=_CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        html_stage.write_text(tpl.replace("__EMBEDDED_DATA__", data_js), encoding="utf-8")
+        fs_atomic.publish_staged_files([(csv_stage, csv_path), (html_stage, html_path), (raw_stage, raw_json)])
 
     return raw_json, csv_path, html_path

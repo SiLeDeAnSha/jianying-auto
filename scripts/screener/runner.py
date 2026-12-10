@@ -8,14 +8,22 @@ from __future__ import annotations
 
 import concurrent.futures
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from typing import Any, Callable
 import threading
 import time
 
+if '.' in __package__:
+    from ..jy_core import fs_atomic
+else:
+    from jy_core import fs_atomic
+
 
 NO_NEW_RESULTS = "No new results; previous score artifacts were left unchanged."
+
+
+class ReportPublicationError(RuntimeError):
+    """Run-level report failure, not a failure to score an individual clip."""
 
 
 @dataclass(frozen=True)
@@ -69,6 +77,12 @@ def run_screening(
     )
     errors: list[dict[str, str]] = []
     t0 = clock()
+    def publish_report(phase: str) -> tuple[Path, Path, Path]:
+        try:
+            return publish(items, rubric, preset, out_dir, source_label)
+        except Exception as exc:
+            raise ReportPublicationError(f"Could not publish {phase} screening report: {exc}") from exc
+
     on_start(len(tasks), len(pending), len(items))
     if pending:
         with executor_api.ThreadPoolExecutor(max_workers=max(1, settings.workers)) as pool:
@@ -85,17 +99,18 @@ def run_screening(
                 task = futures[future]
                 try:
                     item = future.result()
-                    items.append(item)
-                    on_success(done, len(pending), item)
-                    if should_checkpoint(done, len(items)):
-                        publish(items, rubric, preset, out_dir, source_label)
                 except Exception as exc:
                     issue = {"clip_id": task["clip_id"], "error": str(exc)}
                     errors.append(issue)
                     on_failure(done, len(pending), issue)
+                    continue
+                items.append(item)
+                on_success(done, len(pending), item)
+                if should_checkpoint(done, len(items)):
+                    publish_report("checkpoint")
 
     wall_seconds = round(clock() - t0, 2)
-    artifacts = None if errors and not items else publish(items, rubric, preset, out_dir, source_label)
+    artifacts = None if errors and not items else publish_report("final")
     return ScanResult(items, errors, artifacts, wall_seconds)
 
 
@@ -110,4 +125,4 @@ def write_catalog_updates(
 ) -> None:
     updates = build_updates(items, rubric, preset, auto_exclude_d=auto_exclude_d)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(updates, ensure_ascii=False, indent=2), encoding="utf-8")
+    fs_atomic.write_json_atomic(path, updates, ensure_ascii=False, indent=2)

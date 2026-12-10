@@ -116,16 +116,30 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     # Optional merge with existing catalog so human/AI visual annotations survive incremental footage additions
     existing_by_path: dict[str, dict[str, Any]] = {}
+    used_ids: set[str] = set()
+    max_id = 0
     if args.merge_existing and out_path.exists():
         try:
             old_cat = json.loads(out_path.read_text(encoding="utf-8-sig"))
             for item in old_cat.get("clips") or []:
-                if isinstance(item, dict) and item.get("path"):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("id"):
+                    id_key = str(item["id"]).casefold()
+                    used_ids.add(id_key)
+                    if match := re.fullmatch(r"clip_([0-9]+)", id_key):
+                        try:
+                            max_id = max(max_id, int(match.group(1)))
+                        except ValueError:
+                            # Unreasonably long numeric-looking IDs remain reserved.
+                            pass
+                if item.get("path"):
                     existing_by_path[str(Path(item["path"]).resolve())] = item
         except Exception:
             pass
 
     clips: list[dict[str, Any]] = []
+    retained_ids: set[str] = set()
     for idx, fp in enumerate(files):
         meta = media_tools.probe_file(fp, ffprobe_bin)
         if not meta.get("ok"):
@@ -139,8 +153,25 @@ def cmd_init(args: argparse.Namespace) -> int:
         auto_shot = _infer_shot_type(raw_hint)
 
         prev = existing_by_path.get(str(fp)) or {}
+        prior_id = prev.get("id")
+        prior_key = str(prior_id).casefold() if prior_id else ""
+        if prior_key and prior_key not in retained_ids:
+            clip_id = prior_id
+        elif args.merge_existing:
+            # Allocate above the old catalog's maximum, regardless of scan
+            # order; if old IDs already collide, only the first retains its ID.
+            max_id += 1
+            clip_id = f"clip_{max_id:03d}"
+            while clip_id.casefold() in used_ids:
+                max_id += 1
+                clip_id = f"clip_{max_id:03d}"
+        else:
+            clip_id = f"clip_{idx + 1:03d}"
+        id_key = str(clip_id).casefold()
+        retained_ids.add(id_key)
+        used_ids.add(id_key)
         clip_entry: dict[str, Any] = {
-            "id": prev.get("id") or f"clip_{idx + 1:03d}",
+            "id": clip_id,
             "file": fp.name,
             "path": str(fp),
             "folder": parent_hint,
