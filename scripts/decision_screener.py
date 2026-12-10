@@ -202,6 +202,27 @@ class _DecisionScreenerFacade(_FacadeModule):
 
 
 _LEGACY_IMPORT_NAMES = ('argparse', 'base64', 'concurrent', 'csv', 'hashlib', 'BaseHTTPRequestHandler', 'ThreadingHTTPServer', 'json', 'math', 'mimetypes', 'os', 'Path', 're', 'shutil', 'webbrowser', 'subprocess', 'sys', 'threading', 'time', 'Any', 'urllib', 'media_env', 'draft_io')
+# New Python callers should rely only on the documented contract, not the historical
+# wildcard export list. Keep the latter (including standard-library imports) unchanged.
+STABLE_API_NAMES = (
+    "load_rubric",
+    "compute_preset_score",
+    "slowmo_hint",
+    "probe_video_meta",
+    "build_catalog_updates",
+    "apply_decisions_to_catalog",
+    "expand_catalog_tasks",
+    "screen_catalog_clips",
+    "calibrate_preset_from_draft",
+    "export_artifacts",
+    "create_webui_server",
+    "build_parser",
+    "main",
+)
+LEGACY_ONLY_NAMES = tuple(
+    name for name in (*_LEGACY_NAMES, *_LEGACY_IMPORT_NAMES) if name not in STABLE_API_NAMES
+)
+
 __all__ = [name for name in (*_LEGACY_NAMES, *_LEGACY_IMPORT_NAMES) if not name.startswith("_")]
 _BINDINGS = {name: tuple(module for module in _MODULES if name in vars(module))
              for name in (*_LEGACY_NAMES, *_LEGACY_IMPORT_NAMES)}

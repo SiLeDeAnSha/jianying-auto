@@ -43,6 +43,8 @@ from .webui_template import (
     DEFAULT_REVIEW_HTML_TEMPLATE,
 )
 
+from .runner import NO_NEW_RESULTS, ScanSettings, run_screening, write_catalog_updates
+
 def _list_runs(runs_root: Path) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
     if not runs_root.exists():
@@ -101,11 +103,6 @@ def create_webui_server(
                 raise RuntimeError(f"目录内未找到支持的视频文件：{folder}")
 
             out_dir = runs_root / run_name
-            out_dir.mkdir(parents=True, exist_ok=True)
-            raw_json_path = out_dir / "raw_decisions.json"
-            cache_dir = out_dir / ".proxy_cache"
-            thumb_dir = out_dir / "thumbs"
-
             api_questions = build_api_questions(rubric)
             active_prof = _load_machine_profile_tier("auto")
             web_lite = active_prof == "lite"
@@ -114,54 +111,40 @@ def create_webui_server(
             web_max_h = 360 if web_lite else 480
             web_threads = 2 if web_lite else 0
             web_sem = threading.Semaphore(1) if web_lite else _FFMPEG_SEM
-            to_run, items = _resume_tasks(
-                tasks, raw_json_path, rubric, api_questions, resolution="low", fps=web_fps,
-                max_height=web_max_h, low_spec=web_lite,
+
+            def started(total: int, _pending: int, cached: int) -> None:
+                with jobs_lock:
+                    job["total"] = total
+                    job["done"] = cached
+
+            def scored(_done: int, _total: int, item: dict[str, Any]) -> None:
+                with jobs_lock:
+                    job["done"] += 1
+                    job["last_file"] = item["file"]
+
+            def failed(_done: int, _total: int, issue: dict[str, str]) -> None:
+                with jobs_lock:
+                    job["failed"] += 1
+                    job["last_file"] = f"ERROR: {issue['clip_id']} ({issue['error']})"
+
+            result = run_screening(
+                tasks=tasks, api_key=api_key, rubric=rubric, questions=api_questions, preset=preset,
+                out_dir=out_dir, source_label=str(folder), settings=ScanSettings(
+                    workers=web_workers, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin,
+                    resolution="low", fps=web_fps, max_height=web_max_h,
+                    low_spec=web_lite, ffmpeg_threads=web_threads, ffmpeg_semaphore=web_sem,
+                ),
+                resume=_resume_tasks, evaluate=evaluate_task, publish=export_artifacts,
+                on_start=started, on_success=scored, on_failure=failed,
+                should_checkpoint=lambda _done, saved: saved == 1 or saved % 3 == 0,
+                executor_api=concurrent.futures,
             )
-            with jobs_lock:
-                job["total"] = len(tasks)
-                job["done"] = len(items)
-            if to_run:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=web_workers) as pool:
-                    fmap = {
-                        pool.submit(
-                            evaluate_task,
-                            t,
-                            api_key,
-                            api_questions,
-                            rubric,
-                            cache_dir,
-                            thumb_dir,
-                            ffmpeg_bin,
-                            ffprobe_bin,
-                            "low",
-                            web_fps,
-                            web_max_h,
-                            web_lite,
-                            web_threads,
-                            web_sem,
-                        ): t
-                        for t in to_run
-                    }
-                    for fut in concurrent.futures.as_completed(fmap):
-                        t = fmap[fut]
-                        try:
-                            it = fut.result()
-                            items.append(it)
-                            with jobs_lock:
-                                job["done"] += 1
-                                job["last_file"] = it["file"]
-                            if job["done"] == 1 or job["done"] % 3 == 0:
-                                export_artifacts(items, rubric, preset, out_dir, str(folder))
-                        except Exception as exc:
-                            with jobs_lock:
-                                job["failed"] += 1
-                                job["last_file"] = f"ERROR: {t['clip_id']} ({exc})"
-            if job["failed"] and not items:
-                raise RuntimeError("No new results; previous score artifacts were left unchanged.")
-            export_artifacts(items, rubric, preset, out_dir, str(folder))
-            updates = build_catalog_updates(items, rubric, preset, auto_exclude_d=True)
-            (out_dir / "updates.json").write_text(json.dumps(updates, ensure_ascii=False, indent=2), encoding="utf-8")
+            if result.artifacts is None:
+                raise RuntimeError(NO_NEW_RESULTS)
+            write_catalog_updates(
+                out_dir / "updates.json", result.items, rubric, preset,
+                build_updates=build_catalog_updates, auto_exclude_d=True,
+            )
             with jobs_lock:
                 job["status"] = "completed"
         except Exception as exc:

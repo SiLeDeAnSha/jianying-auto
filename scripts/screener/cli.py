@@ -40,6 +40,8 @@ from .server import (
     cmd_serve,
 )
 
+from .runner import NO_NEW_RESULTS, ScanSettings, run_screening, write_catalog_updates
+
 def cmd_screen(args: argparse.Namespace) -> int:
     rubric = load_rubric(args.rubric, args.addon)
     if args.preset not in rubric.get("presets", {}):
@@ -96,79 +98,55 @@ def cmd_screen(args: argparse.Namespace) -> int:
         print("No matching video clips found.", file=sys.stderr)
         return 1
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    raw_json_path = out_dir / "raw_decisions.json"
-    cache_dir = out_dir / ".proxy_cache"
-    thumb_dir = out_dir / "thumbs"
-
     api_questions = build_api_questions(rubric)
-    to_run, items = _resume_tasks(
-        tasks, raw_json_path, rubric, api_questions, resolution=args.resolution, fps=eff_fps,
-        max_height=eff_max_height, low_spec=is_lite, allow_resume=not args.no_resume,
-    )
-    errors: list[dict[str, str]] = []
 
-    t0 = time.perf_counter()
-    if to_run:
+    def started(total: int, pending: int, cached: int) -> None:
+        if pending:
+            print(
+                f"Screening {pending} clips ({len(api_questions)} dims/clip, cached={cached}, "
+                f"profile={active_profile}, workers={eff_workers}, fps={eff_fps}, max_h={eff_max_height}, ff_conc={eff_ff_conc})...",
+                flush=True,
+            )
+
+    def scored(done: int, total: int, item: dict[str, Any]) -> None:
+        sc = compute_preset_score(item, rubric, args.preset)
+        shot_zh = map_to_catalog_shot_type(item["answers"])
         print(
-            f"Screening {len(to_run)} clips ({len(api_questions)} dims/clip, cached={len(items)}, "
-            f"profile={active_profile}, workers={eff_workers}, fps={eff_fps}, max_h={eff_max_height}, ff_conc={eff_ff_conc})...",
+            f"[{done}/{total}] {item['clip_id']} | {item['duration_sec']}s "
+            f"({item['size_mb']}MB->{item['proxy_mb']}MB) | proxy={item['proxy_sec']}s api={item['api_sec']}s | "
+            f"[{sc['tier']} {sc['score_100']:5.1f}] {shot_zh} | tok={item['input_tokens']} (${item['est_cost_usd']:.5f})",
             flush=True,
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, eff_workers)) as pool:
-            fmap = {
-                pool.submit(
-                    evaluate_task,
-                    t,
-                    api_key,
-                    api_questions,
-                    rubric,
-                    cache_dir,
-                    thumb_dir,
-                    ffmpeg_bin,
-                    ffprobe_bin,
-                    args.resolution,
-                    eff_fps,
-                    eff_max_height,
-                    is_lite,
-                    eff_ff_threads,
-                    eff_sem,
-                ): t
-                for t in to_run
-            }
-            done = 0
-            for fut in concurrent.futures.as_completed(fmap):
-                t = fmap[fut]
-                done += 1
-                try:
-                    it = fut.result()
-                    items.append(it)
-                    sc = compute_preset_score(it, rubric, args.preset)
-                    shot_zh = map_to_catalog_shot_type(it["answers"])
-                    print(
-                        f"[{done}/{len(to_run)}] {it['clip_id']} | {it['duration_sec']}s "
-                        f"({it['size_mb']}MB->{it['proxy_mb']}MB) | proxy={it['proxy_sec']}s api={it['api_sec']}s | "
-                        f"[{sc['tier']} {sc['score_100']:5.1f}] {shot_zh} | tok={it['input_tokens']} (${it['est_cost_usd']:.5f})",
-                        flush=True,
-                    )
-                    if done == 1 or done % 5 == 0:
-                        export_artifacts(items, rubric, args.preset, out_dir, source_label)
-                except Exception as exc:
-                    errors.append({"clip_id": t["clip_id"], "error": str(exc)})
-                    print(f"[{done}/{len(to_run)}] ERROR {t['clip_id']}: {exc}", file=sys.stderr, flush=True)
 
-    wall = round(time.perf_counter() - t0, 2)
-    if errors and not items:
-        print("No new results; previous score artifacts were left unchanged.", file=sys.stderr)
+    def failed(done: int, total: int, issue: dict[str, str]) -> None:
+        print(f"[{done}/{total}] ERROR {issue['clip_id']}: {issue['error']}", file=sys.stderr, flush=True)
+
+    result = run_screening(
+        tasks=tasks, api_key=api_key, rubric=rubric, questions=api_questions, preset=args.preset,
+        out_dir=out_dir, source_label=source_label, settings=ScanSettings(
+            workers=eff_workers, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin,
+            resolution=args.resolution, fps=eff_fps, max_height=eff_max_height,
+            low_spec=is_lite, ffmpeg_threads=eff_ff_threads, ffmpeg_semaphore=eff_sem,
+            allow_resume=not args.no_resume,
+        ),
+        resume=_resume_tasks, evaluate=evaluate_task, publish=export_artifacts,
+        on_start=started, on_success=scored, on_failure=failed,
+        should_checkpoint=lambda done, _saved: done == 1 or done % 5 == 0,
+        executor_api=concurrent.futures, clock=time.perf_counter,
+    )
+    if result.artifacts is None:
+        print(NO_NEW_RESULTS, file=sys.stderr)
         return 2
-    raw_p, csv_p, html_p = export_artifacts(items, rubric, args.preset, out_dir, source_label)
-
+    items, errors = result.items, result.errors
+    raw_p, csv_p, html_p = result.artifacts
+    wall = result.wall_seconds
     updates_p = None
     if args.emit_catalog_updates:
-        updates = build_catalog_updates(items, rubric, args.preset, auto_exclude_d=not args.no_auto_exclude_d)
         updates_p = Path(args.emit_catalog_updates).expanduser().resolve()
-        updates_p.parent.mkdir(parents=True, exist_ok=True)
-        updates_p.write_text(json.dumps(updates, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_catalog_updates(
+            updates_p, items, rubric, args.preset, build_updates=build_catalog_updates,
+            auto_exclude_d=not args.no_auto_exclude_d,
+        )
 
     tot_tokens = sum(int(i.get("input_tokens") or 0) for i in items)
     tot_cost = sum(float(i.get("est_cost_usd") or 0.0) for i in items)
