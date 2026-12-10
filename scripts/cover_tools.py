@@ -21,8 +21,11 @@ import tempfile
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 if __package__:
+    from . import doc_intro, editorial_graphics
     from .jy_core import media_env
 else:
+    import doc_intro
+    import editorial_graphics
     from jy_core import media_env
 
 
@@ -447,14 +450,53 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--spec", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.set_defaults(func=make_grid)
+    p = modes.add_parser("mobile-preview", help="Preview still/video playback in a 9:16 phone viewport.")
+    p.add_argument("input", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--at", type=float, default=0, help="Video frame time in seconds.")
+    p.add_argument("--width", type=int, default=390, help="Phone canvas width in pixels.")
+    p.add_argument("--text-box", action="append", type=editorial_graphics._preview_text_box, default=[],
+                   help="Key text LABEL:X,Y,W,H in source frame pixels (repeatable).")
+    p.add_argument("--ffmpeg", default="ffmpeg")
+    p.set_defaults(func=editorial_graphics.mobile_preview)
+    p = modes.add_parser("render-namecard", help="Render transparent 1920×1080 interview name cards.")
+    p.add_argument("--name")
+    p.add_argument("--line1")
+    p.add_argument("--line2")
+    p.add_argument("--preset", choices=("navy_card", "minimal_shadow"), default="navy_card")
+    p.add_argument("--name-font", type=Path)
+    p.add_argument("--identity-font", type=Path)
+    p.add_argument("--letter-spacing", type=float, default=0)
+    p.add_argument("--highlight", default="#e2c898")
+    p.add_argument("--bg-sample", type=Path)
+    p.add_argument("--batch", type=Path)
+    p.add_argument("--out", type=Path)
+    p.add_argument("--out-dir", type=Path)
+    p.set_defaults(func=lambda args: editorial_graphics.render_namecards(args, new_output_dir))
+    p = modes.add_parser("render-doc-intro", help="Render a title intro from the first PDF page or an image.")
+    p.add_argument("input", type=Path)
+    p.add_argument("--title", required=True)
+    p.add_argument("--subtitle", default="")
+    p.add_argument("--credit", default="")
+    p.add_argument("--duration", type=float, default=3.6)
+    p.add_argument("--fps", type=int, default=25)
+    p.add_argument("--background", choices=tuple(doc_intro.BACKGROUNDS), default="navy")
+    p.add_argument("--font", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--ffmpeg", default="ffmpeg")
+    p.add_argument("--ffprobe", default="ffprobe")
+    p.set_defaults(func=doc_intro.render_doc_intro)
     args = parser.parse_args(argv)
     try:
         result = args.func(args)
-    except (CoverError, OSError, json.JSONDecodeError, Image.DecompressionBombError) as exc:
+    except (CoverError, editorial_graphics.GraphicsError, OSError, json.JSONDecodeError,
+            Image.DecompressionBombError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
-    print(json.dumps({"ok": True, "out_dir": str(args.out_dir.expanduser().absolute()), **result},
-                     ensure_ascii=False, allow_nan=False))
+    out_dir = getattr(args, "out_dir", None)
+    if out_dir is not None:
+        result.setdefault("out_dir", str(out_dir.expanduser().absolute()))
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False, allow_nan=False))
     return 0
 
 

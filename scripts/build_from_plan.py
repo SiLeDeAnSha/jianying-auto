@@ -25,12 +25,12 @@ import sys
 from typing import Any
 
 if __package__:
-    from .interview_rules import validate_interview_plan
+    from .interview_rules import PRESETS, validate_interview_plan
     from .jy_core import fs_atomic
     from .subtitle_tools import check_cjk_punctuation_font, parse_srt_text, visual_width
     from .title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
 else:
-    from interview_rules import validate_interview_plan
+    from interview_rules import PRESETS, validate_interview_plan
     from jy_core import fs_atomic
     from subtitle_tools import check_cjk_punctuation_font, parse_srt_text, visual_width
     from title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
@@ -1216,12 +1216,30 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
     )
 
     interview_report = validate_interview_plan(plan, width, height, resolved_tracks)
+    preset = plan.get("editorial_preset")
+    preset_enabled = isinstance(preset, str) and preset in PRESETS
     title_report = prepare_title_layout(
         resolved_tracks, text_styles, width, height, _effective_text_style,
-        auto_optical=interview_report is not None,
+        auto_optical=preset_enabled,
+        check_mobile=preset_enabled or plan.get("check_mobile_font") is True or getattr(args, "check_mobile_font", False),
     )
     if title_report:
         warnings.extend(title_report["spacing_warnings"])
+        warnings.extend(title_report.get("mobile_warnings", []))
+    if interview_report:
+        warnings.extend(warning for warning in interview_report["warnings"] if warning.startswith("WARN "))
+    visual_report = None
+    if getattr(args, "check_visual", False):
+        if __package__:
+            from .visual_audit import audit_visual_broll
+        else:
+            from visual_audit import audit_visual_broll
+        visual_report = audit_visual_broll(
+            resolved_tracks,
+            resolve_media=lambda src: _resolve_media_path(src, media_map, media_root),
+            threshold=getattr(args, "visual_threshold", 6),
+        )
+        warnings.extend(visual_report["warnings"])
     _validate_text_layout(resolved_tracks, text_styles, width, height, allow_tw_punct, cards, warnings)
     cards_track = "LowerThirdCards"
     if cards:
@@ -1568,6 +1586,8 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
             result["title_layout"] = title_report
         if interview_report is not None:
             result["interview"] = interview_report
+        if visual_report is not None:
+            result["visual_audit"] = visual_report
         if cards:
             result["lower_thirds"] = [
                 {"path": str(draft_dir / c["relative_path"]), "bbox": c["box"]}
@@ -1639,6 +1659,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-tw-punct", action="store_true", help="Explicitly allow TW/HK centered punctuation fonts on Chinese text.")
     p.add_argument("--allow-replace", action="store_true", help="Allow overwriting an existing draft folder.")
     p.add_argument("--dry-run", action="store_true", help="Validate plan, paths, enums, and overlaps without writing files.")
+    p.add_argument("--check-mobile-font", action="store_true", help="Warn about mobile legibility for known title/caption roles.")
+    p.add_argument("--check-visual", action="store_true", help="Compare B-roll midpoint frames offline; use with --dry-run for read-only review.")
+    p.add_argument("--visual-threshold", type=int, choices=range(65), metavar="0..64", default=6, help="Maximum dHash distance considered similar (default 6).")
     p.add_argument("--skip-sync", action="store_true", help="Skip automatic draft_tools.py sync-info.")
     p.add_argument("--skip-validate", action="store_true", help="Skip automatic draft_tools.py validate.")
     p.add_argument("--schema", action="store_true", help="Print a complete example plan.json schema and exit.")
@@ -1664,7 +1687,7 @@ def main() -> int:
     except TitleRulesError as exc:
         return _emit({
             "ok": False, "error": str(exc), "title_layout": exc.title_report,
-            "warnings": exc.title_report["spacing_warnings"],
+            "warnings": exc.title_report["spacing_warnings"] + exc.title_report.get("mobile_warnings", []),
         }, code=1)
     except Exception as exc:
         return _emit({"ok": False, "error": str(exc)}, code=1)

@@ -67,3 +67,30 @@ Pause-based extraction finds candidate frames, not verified expressions. Review 
 ```
 
 Review the eye/nose overlays, clean horizontal cover, portrait cover, and the centered portrait crop of the landscape cover. Export only the ratios needed by the destination.
+
+## Editorial preflight before final review
+
+- Run `media_tools.py check-focus --plan plan.json` on actual used source
+  intervals. Head/mid/tail edge energy is a review signal, not autofocus
+  metadata. Inspect suggested later in-points before changing any edit.
+- Run `media_tools.py check-tail-audio --plan plan.json` before mixing.
+  RMS may respond to background music or noise, so listen before extending
+  an answer to the suggested gap. After a dialogue edit, regenerate ducking
+  with `media_tools.py master-bgm music.wav -o LocalAssets/music.wav --from-plan plan.json --natural-ending`.
+  Give an explicit duration or voice windows only to override plan values.
+- At a visible same-speaker/source jump caused by an internal trim, cover
+  both sides with muted upper-track B-roll and keep the original speech.
+  Label the interview and its cutaways with the same course/person `group`.
+- To annotate a course, for example:
+  `catalog_tools.py annotate --catalog catalog.json --range C0417-C0420 --group 江娟_PS`.
+  The alternatives command limits labelled shots to their group by default;
+  use `--allow-cross-group` only when footage is actually interchangeable.
+- Run `build_from_plan.py --plan plan.json --dry-run --check-visual --check-mobile-font`
+  for repeat-looking shots and mobile font warnings. A dHash match is a cue
+  to compare clips, not an assertion they reuse source footage.
+- Generate the phone mock-up and clean graphics using [editorial assets](editorial-assets.md).
+  Use `subtitle_tools.py export-script plan.json -o review.txt` for dialogue-only
+  review. If a plan stores nameplates only as images, supply a speaker map
+  instead of guessing a name from the image filename. Use `--speaker-map speakers.json`
+  (for example, {"iv_a": "王老师"}); marked SRT and JSON cues can supply speaker names directly.
+  For one known speaker, `--default-speaker` fills otherwise unlabeled lines.

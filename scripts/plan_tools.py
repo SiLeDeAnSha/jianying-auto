@@ -212,6 +212,10 @@ def _pin_moved_plan_references(plan: dict[str, Any], source_parent: Path, media_
 
     if plan.get("leaders_file"):
         plan["leaders_file"] = pin(plan["leaders_file"])
+    for field in ("catalog", "catalog_path"):
+        catalog = plan.get(field)
+        if isinstance(catalog, str) and catalog.strip():
+            plan[field] = str((source_parent / Path(catalog).expanduser()).resolve())
     rules = plan.get("subtitle_rules")
     if isinstance(rules, dict) and "glossary" in rules:
         glossary = rules["glossary"]
@@ -347,6 +351,12 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
     else:
         seg["src"] = new_src_key
 
+    old_path = old_shot["resolved_path"]
+    if old_path is None or Path(old_path) != new_path:
+        # Provenance and an exception for replaying the old source must not
+        # be inherited by a replacement from a different source file.
+        for field in ("source_id", "raw_path", "source_offset_sec", "allow_reuse"):
+            seg.pop(field, None)
     seg["src_start"] = new_src_start
     if speed != 1.0 or "speed" in seg:
         seg["speed"] = speed
@@ -426,6 +436,52 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
         return _emit(result)
 
 
+def _suggestion_catalog(
+    plan_path: Path, plan: dict[str, Any], override: str | None, media_root: Path | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Index groups by full path only, never by a potentially repeated basename."""
+    configured = override or plan.get("catalog") or plan.get("catalog_path")
+    if configured:
+        path = Path(configured).expanduser()
+        catalog_path = path.resolve() if override else (plan_path.parent / path).resolve()
+    else:
+        locations = [plan_path.parent / "catalog.json"]
+        if media_root is not None:
+            locations.append(media_root / "catalog.json")
+        catalog_path = next((candidate for candidate in locations if candidate.is_file()), None)
+        if catalog_path is None:
+            return {}, []
+
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
+        rows = catalog.get("clips") if isinstance(catalog, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError(f"Expected a clips list in catalog: {catalog_path}")
+    except (OSError, ValueError):
+        if configured:
+            raise
+        # An unrelated or stale default catalog must not break legacy, ungrouped plans.
+        return {}, []
+
+    paths: dict[str, str] = {}
+    groups: dict[str, set[str]] = {}
+    for clip in rows:
+        if not isinstance(clip, dict):
+            continue
+        raw = clip.get("path") or clip.get("abs_path")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        full_path = str((catalog_path.parent / Path(raw).expanduser()).resolve())
+        key = os.path.normcase(full_path)
+        paths[key] = full_path
+        group = clip.get("group")
+        if isinstance(group, str) and group.strip():
+            groups.setdefault(key, set()).add(group.strip())
+
+    # Conflicting duplicate rows are unknown, not an arbitrary cross-group assignment.
+    return {key: next(iter(values)) for key, values in groups.items() if len(values) == 1}, sorted(paths.values())
+
+
 def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
     import media_tools
     from decision_screener import slowmo_hint
@@ -453,9 +509,22 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
                 used_paths.add(str(_resolve_media_path(str(s["src"]), media_map, media_root)))
 
     current_resolved = target["resolved_path"]
-    pool_inputs = args.pool or ([str(media_root)] if media_root else [])
+    catalog_arg = getattr(args, "catalog", None)
+    catalog_groups, catalog_files = _suggestion_catalog(plan_path, plan, catalog_arg, media_root)
+    requested_group = getattr(args, "group", None)
+    plan_group = track["segments"][target_idx].get("group")
+    target_group = (requested_group if requested_group is not None else
+                    plan_group or catalog_groups.get(os.path.normcase(current_resolved or "")))
+    if target_group is not None and (not isinstance(target_group, str) or not target_group.strip()):
+        raise ValueError("Target group must be a nonempty string.")
+    if target_group:
+        target_group = target_group.strip()
+        target["group"] = target_group
+    allow_cross_group = bool(getattr(args, "allow_cross_group", False))
+
+    pool_inputs = args.pool or ([str(media_root)] if media_root else catalog_files)
     if not pool_inputs:
-        return _emit({"ok": False, "error": "Specify --pool <footage_dir> (or set media_root in plan.json)."}, code=1)
+        return _emit({"ok": False, "error": "Specify --pool <footage_dir>, --catalog, or set media_root in plan.json."}, code=1)
 
     ffprobe_bin = media_tools._find_binary("ffprobe")
     pool_files = media_tools._collect_inputs(pool_inputs, media_tools.VIDEO_EXTS, recursive=not args.no_recursive)
@@ -464,6 +533,9 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
     for fp in pool_files:
         fp_str = str(fp)
         if fp_str == current_resolved:
+            continue
+        candidate_group = catalog_groups.get(os.path.normcase(fp_str))
+        if target_group and not allow_cross_group and candidate_group != target_group:
             continue
         meta = media_tools.probe_file(fp, ffprobe_bin)
         if not meta.get("ok") or not meta.get("has_video"):
@@ -499,6 +571,7 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
             {
                 "score": round(score, 1),
                 "unused": not is_used,
+                **({"group": candidate_group} if candidate_group or target_group else {}),
                 "file": fp.name,
                 "path": fp_str,
                 "duration_sec": dur,
@@ -516,7 +589,7 @@ def cmd_suggest_alternatives(args: argparse.Namespace) -> int:
             }
         )
 
-    candidates.sort(key=lambda c: (-c["score"], c["file"]))
+    candidates.sort(key=lambda c: (bool(target_group and c.get("group") != target_group), -c["score"], c["file"]))
     top_n = candidates[: max(1, args.top)]
 
     cs_out = None
@@ -588,6 +661,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--index", type=int, default=None, help="0-based shot index on the track.")
     p_sg.add_argument("--at", type=float, default=None, help="Timeline timestamp in seconds.")
     p_sg.add_argument("--pool", action="append", default=[], help="Footage directory or file(s) to search (default: plan.media_root).")
+    p_sg.add_argument("--catalog", help="Catalog containing candidate groups; defaults to plan catalog or adjacent catalog.json.")
+    p_sg.add_argument("--group", help="Override the target shot's course/person group.")
+    p_sg.add_argument("--allow-cross-group", action="store_true",
+                      help="Also accept ungrouped or other-group candidates, ranked after eligible same-group clips.")
     p_sg.add_argument("--top", type=int, default=5, help="Max candidate recommendations (default: 5).")
     p_sg.add_argument("--prefer-slowmo", action="store_true", help="Recommend ~0.6x playback on eligible high-FPS replacements for muted, unretimed B-roll.")
     p_sg.add_argument("--include-used", action="store_true", help="Also include clips already used elsewhere in the timeline.")

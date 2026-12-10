@@ -11,6 +11,7 @@ except ImportError:  # CLI invoked as python scripts/build_from_plan.py
     from subtitle_tools import visual_width
 
 TITLE_SAFE_FRACTION = .76
+MOBILE_FONT_FLOORS = {"main_title": 7.5, "subtitle_title": 4.0, "interview_caption": 5.0}
 # A conservative estimate calibrated against the oversized real v11 titles and the corrected v13.
 # JianYing's native editable text renderer does not expose glyph bounds to the plan builder.
 _TITLE_EM_RESERVE = 1.5
@@ -98,6 +99,29 @@ def _horz_transform(seg: dict[str, Any]) -> tuple[float, float]:
     return tx, scale_x
 
 
+def _mobile_text_role(track: str, seg: dict[str, Any], style: dict[str, Any]) -> str | None:
+    role = str(seg.get("role") or style.get("role") or "").strip().casefold().replace("-", "_")
+    if role in ("eyebrow", "chapter", "chapter_title", "chapter_question", "nameplate", "lower_third"):
+        return None
+    if role in ("main_title", "film_title", "title", "主标题", "主标"):
+        return "main_title"
+    if role in ("subtitle_title", "sub_title", "film_subtitle", "secondary_title", "副标题", "副标"):
+        return "subtitle_title"
+    if role in ("interview_caption", "interview_subtitle", "caption", "subtitle", "采访字幕", "字幕"):
+        return "interview_caption"
+    raw = seg.get("style")
+    base = str(raw.get("base") if isinstance(raw, dict) else raw or "").casefold()
+    if base in ("film_title", "main_title"):
+        return "main_title"
+    if base in ("film_sub", "film_subtitle", "subtitle_title", "secondary_title"):
+        return "subtitle_title"
+    if base in ("subtitle", "caption", "interview_caption") or track.casefold() in (
+        "subtitles", "captions", "interviewsubtitles", "采访字幕", "字幕",
+    ):
+        return "interview_caption"
+    return None
+
+
 def _estimate_width(lines: list[str], em: float, spacing: int, scale: float) -> float:
     # Use nonnegative spacing for a conservative threshold; hand-measured bounds may be supplied.
     pad_per_char = max(0, spacing) * .05 * em * _TITLE_EM_RESERVE
@@ -109,6 +133,7 @@ def _estimate_width(lines: list[str], em: float, spacing: int, scale: float) -> 
 def prepare_title_layout(
     resolved_tracks: list, text_styles: dict, width: int, height: int,
     resolve_style: Callable[[dict, dict], dict], *, auto_optical: bool = False,
+    check_mobile: bool = False,
 ) -> dict[str, Any] | None:
     """Normalize optical corrections on copied segments and block titles outside the safe zone."""
     if width <= 0 or height <= 0:
@@ -118,6 +143,8 @@ def prepare_title_layout(
         "safe_fraction": TITLE_SAFE_FRACTION, "titles": [], "spacing_warnings": [],
         "optical_adjustments": [], "errors": errors,
     }
+    if check_mobile:
+        report["mobile_warnings"] = []
     margin = (1 - TITLE_SAFE_FRACTION) / 2 * width
     for kind, track, segments in resolved_tracks:
         if kind != "text":
@@ -132,6 +159,19 @@ def prepare_title_layout(
             if _CJK_SPACING.search(text):
                 warnings.append(f"{label}: manual spaces between Chinese characters or adjacent to fullwidth punctuation; use letter_spacing if tracking is needed.")
             spacing = native_spacing(style.get("letter_spacing", 0), label)
+            if check_mobile and text.strip():
+                role = _mobile_text_role(track, seg, style)
+                if role:
+                    clip = seg.get("clip") or {}
+                    effective = float(style.get("size", 6)) * abs(float(clip.get("scale_y", clip.get("scale", 1))))
+                    floor = MOBILE_FONT_FLOORS[role]
+                    if not math.isfinite(effective) or effective < floor:
+                        suggestion = (" Try an eyebrow + main title + subtitle instead of shrinking."
+                                      if role == "subtitle_title" else " Increase the size for mobile playback.")
+                        report["mobile_warnings"].append(
+                            f"WARN {label}: {role} size {effective:g} is below the 1080p-equivalent "
+                            f"mobile minimum {floor:g}.{suggestion}"
+                        )
             centered = int(style.get("align", 1)) == 1
             title = _is_title(track, seg, style) and (centered or style.get("title_safe") is True)
             if (not title and style.get("optical_center_punct") is not True) or not text.strip():
@@ -184,6 +224,6 @@ def prepare_title_layout(
                 )
     if errors:
         raise TitleRulesError(errors, report)
-    if any(report[key] for key in ("titles", "spacing_warnings", "optical_adjustments")):
+    if check_mobile or any(report[key] for key in ("titles", "spacing_warnings", "optical_adjustments")):
         return report
     return None

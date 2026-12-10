@@ -98,6 +98,24 @@ class TestSwapTransaction(unittest.TestCase):
         self.assertIn(".700000s", payload["error"])
         self.assert_plan_unchanged(out)
 
+    def test_replace_keeps_same_source_provenance_but_never_inherits_it_across_files(self):
+        provenance = {"source_id": "clip-A", "raw_path": "raw-a.mov", "source_offset_sec": 3.5, "allow_reuse": True}
+        self.plan["tracks"][0]["segments"][0].update(provenance, group="class_a")
+        self.plan["media"] = {"same-source-alias": str(self.source)}
+        self.plan["catalog"] = "catalog.json"
+        self.write_plan()
+        for key, source, keep in (("same", "same-source-alias", True), ("swapped", self.short_clip, False)):
+            with self.subTest(keep=keep):
+                output = self.base / "versions" / f"{key}.json"
+                proc, report = self.swap("--auto-fit-speed", "--output", str(output), source=source)
+                self.assertEqual(proc.returncode, 0, report)
+                written = json.loads(output.read_bytes())
+                segment = written["tracks"][0]["segments"][0]
+                self.assertEqual({k: segment[k] for k in provenance if k in segment}, provenance if keep else {})
+                self.assertEqual(segment["group"], "class_a")
+                self.assertEqual(written["catalog"], str(self.base / "catalog.json"))
+                self.assert_plan_unchanged()
+
     def test_reject_nonfinite_or_nonpositive_timing(self):
         for flag in ("--speed=nan", "--speed=inf", "--speed=0", "--speed=-1",
                      "--src-start=nan", "--src-start=-1", "--src-start=inf"):

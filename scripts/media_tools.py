@@ -13,6 +13,8 @@ Subcommands:
   audio-preflight  Check stereo interview channel balance and optionally repair a copy.
   polish-voice   Render offline 48kHz dialogue stems and report measured loudness.
   master-bgm     Master edit-length music with adaptive dialogue ducking and optional natural ending.
+  check-focus    Inspect focus within selected source ranges, not whole clips.
+  check-tail-audio  Check interview out-points for audible energy crossing the cut.
   calibrate-sfx  Trim, level, limit and vary a user-supplied effect.
   audit-color    Run FFmpeg signalstats across clips to measure exposure/saturation & suggest native offsets.
 """
@@ -934,12 +936,13 @@ def _active_audio_bounds(ffmpeg: str, path: Path, duration: float, threshold: fl
 
 
 def _decode_audio_slice(
-    ffmpeg: str, path: Path, start: float, seconds: float, rate: int = 8000,
+    ffmpeg: str, path: Path, start: float, seconds: float, rate: int = 8000, *, local_only: bool = False,
 ) -> array.array:
-    cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", f"{start:.6f}", "-i", str(path),
+    local = ["-protocol_whitelist", "file,pipe"] if local_only else []
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", f"{start:.6f}", *local, "-i", str(path),
            "-t", f"{seconds:.6f}", "-map", "0:a:0",
            "-ac", "2", "-ar", str(rate), "-f", "s16le", "-"]
-    p = subprocess.run(cmd, capture_output=True)
+    p = subprocess.run(cmd, capture_output=True, timeout=30 if local_only else None)
     if p.returncode:
         raise RuntimeError(f"Could not analyze audio energy: {p.stderr.decode('utf-8', errors='replace')[-700:]}")
     samples = array.array("h")
@@ -955,6 +958,106 @@ def _energy_db(samples: array.array, start: int = 0, end: int | None = None) -> 
         return None
     squared = sum(s * s for s in samples[start:end])
     return 10.0 * math.log10(squared / (end - start) / (32768 ** 2)) if squared else None
+
+
+def _audit_sources(args: argparse.Namespace, *, voice_only: bool):
+    if __package__:
+        from . import media_audits as audit
+    else:
+        import media_audits as audit
+
+    if args.plan:
+        if args.input is not None or args.src_end is not None or getattr(args, "src_start", None) is not None:
+            raise ValueError("Use --plan by itself, or a single input with source times.")
+        plan = audit.load_plan(args.plan)
+        for item in audit.iter_plan_segments(plan):
+            if (voice_only and not audit.is_interview_voice(item)) or (not voice_only and item.kind != "video"):
+                continue
+            source = audit.resolve_plan_media(plan, item.segment.get("src"))
+            if source.suffix.lower() in audit.STILL_EXTS:
+                continue
+            start, end = audit.source_bounds(item)
+            details = {"track": item.track, "segment_index": item.index, "segment": item.label,
+                       "timeline_start_sec": item.start_us / 1e6, "timeline_end_sec": item.end_us / 1e6}
+            yield source, start, end, details
+    else:
+        if not args.input:
+            raise ValueError("Provide an input media file or --plan.")
+        if voice_only and args.src_end is None:
+            raise ValueError("A single input needs --cut (source time in seconds).")
+        source = Path(args.input).expanduser().resolve(strict=True)
+        start = getattr(args, "src_start", None)
+        yield source, start if start is not None else 0.0, args.src_end, {}
+
+
+def _local_audit_probe(path: Path, ffprobe: str) -> dict[str, Any]:
+    def run(argv: list[str], **kwargs):
+        return subprocess.run([argv[0], "-protocol_whitelist", "file,pipe", *argv[1:]],
+                              timeout=30, **kwargs)
+
+    return media_env.probe_media_file(path, ffprobe, run=run, parse_fps=_parse_fps)
+
+
+def _run_source_audit(args: argparse.Namespace, *, voice_only: bool) -> int:
+    if __package__:
+        from . import media_audits as audit
+    else:
+        import media_audits as audit
+
+    ffmpeg, ffprobe = _find_binary("ffmpeg"), _find_binary("ffprobe")
+    rows = []
+    metadata: dict[Path, dict[str, Any]] = {}
+    for path, start, end, details in _audit_sources(args, voice_only=voice_only):
+        row = {"path": str(path), "file": path.name, **details}
+        try:
+            if path not in metadata:
+                metadata[path] = _local_audit_probe(path, ffprobe)
+            meta = metadata[path]
+            required = "audio" if voice_only else "video"
+            if not meta.get("ok"):
+                raise ValueError(f"Media could not be probed: {meta.get('error', 'unknown error')}")
+            if not meta.get(f"has_{required}"):
+                raise ValueError(f"Source has no {required} stream.")
+            source_duration = float(meta.get("duration_sec") or 0.0)
+            if end is None:
+                end = source_duration
+            if not all(math.isfinite(v) for v in (start, end)) or not 0 <= start < end:
+                raise ValueError("Source range must have finite 0 <= src_start < src_end.")
+            if source_duration > 0 and end > source_duration:
+                if end - source_duration > .020:
+                    raise ValueError(f"Requested source out-point {end:.3f}s exceeds the {source_duration:.3f}s source.")
+                end = source_duration
+                if start >= end:
+                    raise ValueError("Source range starts at or after end of media.")
+            if voice_only:
+                rate = 8000
+                decode_start = max(start, end - .08)
+                samples = _decode_audio_slice(ffmpeg, path, decode_start, end - decode_start + 3.1, rate, local_only=True)
+                findings = audit.tail_energy_report(samples, decode_start, end, rate, _energy_db, args.threshold_db)
+            else:
+                findings = audit.focus_report(path, start, end, ffmpeg, threshold=args.threshold, ratio=args.hunt_ratio)
+            rows.append({**row, **findings})
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            rows.append({**row, "status": "ERROR", "error": str(exc), "src_start": start, "src_end": end})
+    failed = sum(row["status"] == "ERROR" for row in rows)
+    warnings = sum(row["status"] == "WARN" for row in rows)
+    summary = None
+    if not rows:
+        summary = "No audible interview voice segments found." if voice_only else "No moving-video segments found."
+    return _emit({"ok": not failed, "count": len(rows), "warning_count": warnings, "error_count": failed,
+                  "clips": rows, **({"note": summary} if summary else {})}, code=1 if failed else 0)
+
+
+def cmd_check_focus(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.threshold) or args.threshold <= 0 or not 0 < args.hunt_ratio < 1:
+        raise ValueError("Choose a positive finite focus threshold and 0 < --hunt-ratio < 1.")
+    return _run_source_audit(args, voice_only=False)
+
+
+def cmd_check_tail_audio(args: argparse.Namespace) -> int:
+    if args.threshold_db is not None and not -100 <= args.threshold_db < 0:
+        raise ValueError("--threshold-db must be in [-100, 0) dBFS.")
+    return _run_source_audit(args, voice_only=True)
 
 
 def _natural_music_tail(
@@ -1057,18 +1160,49 @@ def _music_envelope(
     return f"volume='pow(10,({adapt}+({under_db-base_db:.4f})*{duck})/20)':eval=frame"
 
 
+def _master_bgm_geometry(args: argparse.Namespace, ffprobe: str) -> tuple[float, list[tuple[float, float]]]:
+    length = args.duration
+    from_plan = getattr(args, "from_plan", None)
+    explicit_voice = args.voice
+    auto_windows: list[tuple[float, float]] = []
+    if from_plan:
+        if __package__:
+            from .media_audits import load_plan, plan_audio_geometry
+        else:
+            from media_audits import load_plan, plan_audio_geometry
+
+        plan = load_plan(from_plan)
+        if length is None or explicit_voice is None:
+            measured_audio: dict[Path, float | None] = {}
+
+            def source_duration(path: Path) -> float | None:
+                if path not in measured_audio:
+                    # A plan can reference the follow-up BGM WAV before it exists.
+                    # Use declared plan duration for unresolved assets in that case.
+                    meta = _local_audit_probe(path, ffprobe) if path.is_file() else {}
+                    measured_audio[path] = (meta.get("duration_sec") or None) if meta.get("ok") else None
+                return measured_audio[path]
+
+            plan_end, auto_windows = plan_audio_geometry(plan, duration_for_audio=source_duration)
+            if length is None:
+                length = plan_end
+    if length is None or not math.isfinite(length) or not 0.1 <= length <= 7200:
+        raise ValueError("Supply --duration or --from-plan with an edit between 0.1 and 7200 seconds.")
+    if explicit_voice is not None:
+        return length, _voice_ranges(explicit_voice, length)
+    return length, [(a, min(length, b)) for a, b in auto_windows if a < length]
+
+
 def cmd_master_bgm(args: argparse.Namespace) -> int:
     ffmpeg, ffprobe = _find_binary("ffmpeg"), _find_binary("ffprobe")
     src = Path(args.input).expanduser().resolve(strict=True)
     out = _output_path(args.output, extension=".wav")
-    length, start, ramp = args.duration, args.start, args.ramp
-    if not math.isfinite(length) or not 0.1 <= length <= 7200:
-        raise ValueError("--duration must be between 0.1 and 7200 seconds.")
+    length, windows = _master_bgm_geometry(args, ffprobe)
+    start, ramp = args.start, args.ramp
     if not math.isfinite(start) or start < 0 or not math.isfinite(ramp) or ramp < 0.05:
         raise ValueError("--start must be nonnegative and --ramp at least 0.05.")
     if not -55 <= args.under_db <= args.intro_db <= -8:
         raise ValueError("Choose -55 <= --under-db <= --intro-db <= -8 (dBFS RMS).")
-    windows = _voice_ranges(args.voice, length)
     meta = _audio_meta(src, ffprobe)
     source_sec = meta["duration_sec"]
     spans = _silence_spans(ffmpeg, src, threshold=-52.0, analysis_sec=min(35.0, source_sec))
@@ -1140,7 +1274,9 @@ def cmd_master_bgm(args: argparse.Namespace) -> int:
         _publish_new_audio(staged, out)
     return _emit({
         "ok": True, "input": str(src), "output": str(out),
-        "duration_sec": measured["duration_sec"], "source_start_sec": round(src_start, 4),
+        "duration_sec": length if getattr(args, "from_plan", None) else measured["duration_sec"],
+        **({"rendered_duration_sec": measured["duration_sec"]} if getattr(args, "from_plan", None) else {}),
+        "source_start_sec": round(src_start, 4),
         "leading_silence_trim_sec": round(lead, 4),
         "natural_ending": {"applied": bool(tail), "source_start_sec": tail[0] if tail else None,
                            "source_end_sec": tail[1] if tail else None, "crossfade_sec": crossfade if tail else None},
@@ -1832,6 +1968,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--include-timeline", action="store_true", help="Include raw per-window RMS dB timeline.")
     p_sp.set_defaults(func=cmd_speech_pauses)
 
+    p_focus = sub.add_parser("check-focus", help="Detect soft frames and focus hunting in selected source ranges.")
+    p_focus.add_argument("input", nargs="?", help="Single local video file.")
+    p_focus.add_argument("--plan", help="Audit moving-video segments used in this plan.")
+    p_focus.add_argument("--src-start", "--src_start", type=float, help="Source in-point in seconds (default: 0).")
+    p_focus.add_argument("--src-end", "--src_end", type=float, help="Source out-point in seconds (default: source end).")
+    p_focus.add_argument("--threshold", type=float, default=65.0, help="Minimum Laplacian variance (default: 65).")
+    p_focus.add_argument("--hunt-ratio", type=float, default=.50, help="Threshold for head/mid-tail focus ratio (default: .5).")
+    p_focus.set_defaults(func=cmd_check_focus)
+
+    p_tail = sub.add_parser("check-tail-audio", help="Check whether energy persists through an interview audio cut.")
+    p_tail.add_argument("input", nargs="?", help="Single local audio or video source.")
+    p_tail.add_argument("--plan", help="Check audible interview voice source out-points used in this plan.")
+    p_tail.add_argument("--cut", "--src-end", "--src_end", dest="src_end", type=float, help="Single source out-point in seconds.")
+    p_tail.add_argument("--threshold-db", type=float, help="Override the adaptive RMS threshold in dBFS.")
+    p_tail.set_defaults(func=cmd_check_tail_audio)
+
     p_bt = sub.add_parser("detect-beats", help="Detect BPM, beat grid, energy drops, and recommended beat-align trim.")
     p_bt.add_argument("input", help="Input music/audio file.")
     p_bt.add_argument("--min-bpm", type=float, default=75.0, help="Minimum BPM search bound (default: 75).")
@@ -1872,9 +2024,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mb = sub.add_parser("master-bgm", help="Trim and master fresh BGM, adapt loudness under voice, optionally splice a quieter ending.")
     p_mb.add_argument("input", help="Already selected source music.")
     p_mb.add_argument("-o", "--output", required=True, help="New output WAV.")
-    p_mb.add_argument("--duration", type=float, required=True, help="Target edit duration seconds.")
+    p_mb.add_argument("--from-plan", help="Read the target duration and interview voice windows from a JSON plan.")
+    p_mb.add_argument("--duration", type=float, help="Target edit duration seconds; overrides plan timing.")
     p_mb.add_argument("--start", type=float, default=0.0, help="Optional source position; leading silence is always skipped.")
-    p_mb.add_argument("--voice", action="append", default=[], help="Voice window START-END in timeline seconds. Repeat for multiple windows.")
+    p_mb.add_argument("--voice", action="append", help="Override plan voice windows with timeline START-END. Repeat for multiple windows.")
+    p_mb.add_argument("--voice-windows", nargs="+", action="extend", dest="voice",
+                      help="Override plan voice windows with one or more timeline START-END ranges.")
     p_mb.add_argument("--intro-db", type=float, default=-19.0, help="Non-voice target (dBFS RMS).")
     p_mb.add_argument("--under-db", type=float, default=-32.0, help="Voice-window target (dBFS RMS).")
     p_mb.add_argument("--ramp", type=float, default=0.45, help="Seconds of duck ramp before and after voice.")

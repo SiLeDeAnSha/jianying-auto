@@ -14,12 +14,12 @@ Operate **script-first** (timeline authoring in native `pyJianYingDraft`). Prefe
 - **Media CLI**: `ffmpeg` / `ffprobe` (macOS fallback: `/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg`).
 - **Helper CLIs** (run `<script> --help` for full flags):
   - `scripts/decision_screener.py`: standalone Gemini Decision 1 footage QC screener, zero-cost video-type preset reranker, calibrator & local WebUI (`screen`, `recompute`, `calibrate`, `dump-rubric`, `serve`).
-  - `scripts/media_tools.py`: offline AV analysis and processing, including `audio-preflight`, `polish-voice`, `master-bgm`, and `calibrate-sfx`.
+  - `scripts/media_tools.py`: offline AV analysis and processing, including `audio-preflight`, `polish-voice`, `master-bgm --from-plan`, `calibrate-sfx`, `check-focus` and `check-tail-audio`.
   - `scripts/color_grade.py`: plan-based exposure/white-balance audit and non-destructive grade proxies.
-  - `scripts/cover_tools.py`: offline pause-frame contact sheets and landmark-aligned 16:9/9:16 covers.
+  - `scripts/cover_tools.py`: offline covers, `mobile-preview`, `render-namecard` and `render-doc-intro`; see [editorial assets](references/editorial-assets.md).
   - `scripts/catalog_tools.py`: semantic footage catalog, narration-to-shot matching & Markdown Footage Gap Report (`init`, `annotate`, `match`).
-  - `scripts/subtitle_tools.py`: local-glossary ASR typo proofreader & single-line anti-wrap splitter/shrinker (`process`, `fix`, `single-line`).
-  - `scripts/build_from_plan.py`: declarative JSON-to-draft builder (`--schema`, `--dry-run`, `--glossary`, `--leaders`, auto `sync-info` + `validate`).
+  - `scripts/subtitle_tools.py`: local-glossary ASR typo proofreader & single-line anti-wrap splitter/shrinker (`process`, `fix`, `single-line`); `export-script` for clean dialogue review.
+  - `scripts/build_from_plan.py`: declarative JSON-to-draft builder (`--schema`, `--dry-run`, `--check-visual`, `--check-mobile-font`, `--glossary`, `--leaders`, auto `sync-info` + `validate`).
   - `scripts/plan_tools.py`: single-shot hot-swap & unused alternative clip recommender (`list-shots`, `replace-shot`, `suggest-alternatives`).
   - `scripts/draft_tools.py`: `sync-info`, `validate`, `inspect`, `search-enum`, `list-word-arts`, `list-music`, `resolve-music`, `remap-paths`, `pack-draft`, `qc-mp4`, `check-leaders`.
   - `scripts/jianying_ui.py`: zero-token local UI bridge over `cua-driver` CLI (including `preview-frames`; fall back to `cua-driver` MCP only for unlisted UI surfaces).

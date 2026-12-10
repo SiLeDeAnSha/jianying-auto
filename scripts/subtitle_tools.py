@@ -8,6 +8,7 @@ Subcommands:
   process     Run glossary typo correction + single-line split/shrink on an SRT file -> SRT + JSON report.
   fix         Run glossary typo correction only on an SRT file -> SRT + JSON diff report.
   single-line Enforce single-line caption constraints (split / shrink / auto) on an SRT file.
+  export-script Export plain spoken review text from a plan, JSON cues, or marked SRT.
 """
 from __future__ import annotations
 
@@ -512,6 +513,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sl = sub.add_parser("single-line", help="Enforce single-line anti-wrap (split/shrink) on an SRT file.")
     _add_common(p_sl, include_glossary=False, include_sl=True)
     p_sl.set_defaults(func=lambda a: _run_srt_cmd(a))
+
+    def _export_script(args: argparse.Namespace) -> int:
+        if __package__:
+            from .review_script import cmd_export_script
+        else:
+            from review_script import cmd_export_script
+        return cmd_export_script(args)
+
+    p_export = sub.add_parser("export-script", help="Export clean dialogue for script review.")
+    p_export.add_argument("input", help="Timeline plan JSON, marked JSON cues or marked SRT.")
+    p_export.add_argument("-o", "--output", help="New .txt or .md file; defaults to stdout.")
+    p_export.add_argument("--track", action="append", default=[], help="Select an exact plan caption track; repeatable.")
+    p_export.add_argument("--speaker-map", help="JSON mapping of source aliases/paths to displayed speaker names.")
+    p_export.add_argument("--default-speaker", default="", help="Name to use for otherwise unlabeled dialogue.")
+    p_export.set_defaults(func=_export_script)
 
     return p
 

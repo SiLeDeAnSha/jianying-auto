@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -134,7 +135,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                             # Unreasonably long numeric-looking IDs remain reserved.
                             pass
                 if item.get("path"):
-                    existing_by_path[str(Path(item["path"]).resolve())] = item
+                    existing_by_path[str((out_path.parent / Path(item["path"]).expanduser()).resolve())] = item
         except Exception:
             pass
 
@@ -189,6 +190,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             "exclude": bool(prev.get("exclude", False)),
             "exclude_reason": prev.get("exclude_reason") or "",
         }
+        if "group" in prev:
+            clip_entry["group"] = prev["group"]
         clips.append(clip_entry)
 
     # Optional visual contact sheet generation in batches (e.g. 16 clips per PNG) for fast multimodal annotation
@@ -254,17 +257,48 @@ def cmd_annotate(args: argparse.Namespace) -> int:
     def file_key(value: Any) -> str:
         return str(value or "").replace(chr(92), "/").strip().casefold()
 
-    def find_candidates(key: str) -> list[dict[str, Any]]:
-        ident = key.casefold()
+    def path_key(value: Any) -> str:
+        if not value:
+            return ""
+        path = Path(str(value)).expanduser()
+        return os.path.normcase(str((cat_path.parent / path).resolve()))
+
+    def find_candidates(key: str, *, exact: bool = False, path_only: bool = False) -> list[dict[str, Any]]:
         file = file_key(key)
-        # Stable ID outranks an exact full filename/path, then a unique basename, then a substring.
+        if path_only:
+            expected = path_key(key)
+            return [c for c in clips if path_key(c.get("path") or c.get("abs_path")) == expected]
+        # Stable ID outranks an exact path/name, then a unique basename, then a substring.
         keys = [
-            [c for c in clips if str(c.get("id") or "").casefold() == ident],
+            [c for c in clips if str(c.get("id") or "").casefold() == key.casefold()],
             [c for c in clips if file_key(c.get("file")) == file or file_key(c.get("path") or c.get("abs_path")) == file],
-            [c for c in clips if file_key(c.get("file")).rsplit("/", 1)[-1] == file],
-            [c for c in clips if file in file_key(c.get("file"))],
         ]
+        if not exact:
+            keys.extend([
+                [c for c in clips if file_key(c.get("file")).rsplit("/", 1)[-1] == file],
+                [c for c in clips if file in file_key(c.get("file"))],
+            ])
         return next((group for group in keys if group), [])
+
+    def find_range(selector: str) -> dict[int, list[dict[str, Any]]]:
+        numbered = r"([^/\\\d:\-]*)([0-9]+)"
+        span = re.fullmatch(rf"\s*{numbered}\s*[-:]\s*{numbered}\s*", selector)
+        if span is None:
+            raise ValueError(f"Invalid clip range {selector!r}; use C0417-C0420 or clip_001-clip_005.")
+        prefix, start, end_prefix, end = span.groups()
+        prefix = prefix.strip().casefold()
+        if end_prefix.strip().casefold() not in ("", prefix) or int(start) > int(end):
+            raise ValueError(f"Clip range {selector!r} must have the same prefix and ascending numbers.")
+        low, high = int(start), int(end)
+        rows: dict[int, list[dict[str, Any]]] = {}
+        for clip in clips:
+            stem = file_key(clip.get("file") or clip.get("path") or clip.get("abs_path")).rsplit("/", 1)[-1]
+            stem = Path(stem).stem
+            key = str(clip.get("id") or "").casefold() if prefix == "clip_" else stem
+            match = re.fullmatch(numbered, key)
+            if match and match[1] == prefix and low <= (number := int(match[2])) <= high:
+                rows.setdefault(number, []).append(clip)
+        return rows
 
     updated: list[str] = []
     not_found: list[str] = []
@@ -273,12 +307,19 @@ def cmd_annotate(args: argparse.Namespace) -> int:
     resolved = []
 
     updates_list: list[dict[str, Any]] = []
+    cli_group = getattr(args, "group", None)
+    paths = getattr(args, "path", None) or []
+    ranges = getattr(args, "clip_range", None) or []
+    if args.updates and (paths or ranges or cli_group is not None):
+        return _emit({"ok": False, "error": "Use --updates alone or provide selectors with --group/annotation flags."}, code=1)
     if args.updates:
         up_path = Path(args.updates).expanduser().resolve()
         raw = json.loads(up_path.read_text(encoding="utf-8-sig"))
         updates_list = raw if isinstance(raw, list) else (raw.get("updates") or raw.get("clips") or [])
-    elif args.id:
-        u: dict[str, Any] = {"id": args.id}
+    elif args.id or paths or ranges:
+        u: dict[str, Any] = {}
+        if cli_group is not None:
+            u["group"] = cli_group
         if args.desc is not None:
             u["description"] = args.desc
         if args.shot_type is not None:
@@ -292,20 +333,39 @@ def cmd_annotate(args: argparse.Namespace) -> int:
         if args.exclude:
             u["exclude"] = True
             u["exclude_reason"] = args.exclude_reason or "excluded"
-        updates_list = [u]
+        updates_list = ([{**u, "id": args.id}] if args.id else [])
+        updates_list += [{**u, "path": path} for path in paths]
+        updates_list += [{**u, "range": span} for span in ranges]
     else:
-        return _emit({"ok": False, "error": "Provide either --updates <updates.json> or --id <clip_id>."}, code=1)
+        return _emit({"ok": False, "error": "Provide --updates, --id, --path, or --range."}, code=1)
 
     if not isinstance(updates_list, list):
         return _emit({"ok": False, "error": "Updates must be a list of objects; catalog unchanged."}, code=1)
+    def describe_matches(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{"id": clip.get("id"), "file": clip.get("file"),
+                 "path": clip.get("path") or clip.get("abs_path")} for clip in matches]
+
     for index, u in enumerate(updates_list):
-        key = str(u.get("id") or u.get("file") or "").strip() if isinstance(u, dict) else ""
-        if not key:
+        key = str(u.get("range") or u.get("path") or u.get("id") or u.get("file") or "").strip() if isinstance(u, dict) else ""
+        if not key or ("group" in u and (not isinstance(u["group"], str) or not u["group"].strip())):
             invalid.append(index)
             continue
-        matches = find_candidates(key)
+        if u.get("range"):
+            try:
+                buckets = find_range(key)
+            except ValueError as exc:
+                return _emit({"ok": False, "error": str(exc), "updated_count": 0}, code=1)
+            if not buckets:
+                not_found.append(key)
+            for number, matches in sorted(buckets.items()):
+                if len(matches) > 1:
+                    ambiguous[f"{key} ({number})"] = describe_matches(matches)
+                else:
+                    resolved.append((u, matches[0]))
+            continue
+        matches = find_candidates(key, exact="group" in u, path_only=bool(u.get("path")))
         if len(matches) > 1:
-            ambiguous[key] = [{"id": clip.get("id"), "file": clip.get("file")} for clip in matches]
+            ambiguous[key] = describe_matches(matches)
         elif not matches:
             not_found.append(key)
         else:
@@ -319,6 +379,8 @@ def cmd_annotate(args: argparse.Namespace) -> int:
         for field in ("description", "shot_type", "quality", "exclude", "exclude_reason"):
             if field in u and u[field] is not None:
                 target[field] = u[field]
+        if "group" in u:
+            target["group"] = u["group"].strip()
         if "subjects" in u and isinstance(u["subjects"], list):
             target["subjects"] = sorted(set(target.get("subjects") or []) | {str(x).strip() for x in u["subjects"] if str(x).strip()})
         if "tags" in u and isinstance(u["tags"], list):
@@ -655,7 +717,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("annotate", help="Merge visual descriptions, subjects, shot types, or exclusions into catalog.json.")
     p_an.add_argument("--catalog", required=True, help="Path to catalog.json.")
     p_an.add_argument("--updates", help="Path to batch updates JSON array/object.")
-    p_an.add_argument("--id", help="Exact clip ID, exact path/name, or unique filename substring.")
+    p_an.add_argument("--id", help="Exact ID or path/name; legacy non-group edits also accept unique filename substrings.")
+    p_an.add_argument("--path", action="append", help="Exact clip path (repeatable; relative paths use the catalog directory).")
+    p_an.add_argument("--range", dest="clip_range", action="append", metavar="FIRST-LAST",
+                      help="Inclusive filename-number or catalog-ID range, e.g. C0417-C0420 or clip_001-clip_005 (repeatable).")
+    p_an.add_argument("--group", help="Course/person group label to assign to the selected clips.")
     p_an.add_argument("--desc", help="Visual description.")
     p_an.add_argument("--shot-type", help="Shot type label (e.g. 航拍/全景/中景/特写/采访/空镜).")
     p_an.add_argument("--subjects", help="Comma-separated visible subjects (e.g. 荣县麻辣鸡,红马甲,市民).")

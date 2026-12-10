@@ -142,3 +142,29 @@ python scripts/plan_tools.py list-shots --plan plan.json
 python scripts/plan_tools.py suggest-alternatives --plan plan.json --at 10.0 --pool ./footage --contact-sheet alts.png
 python scripts/plan_tools.py replace-shot --plan plan.json --at 10.0 --new-src ./footage/alt.mp4 -o plan_v2.json --build
 ```
+
+## Editorial preflight (v1.14)
+
+Legacy plans keep their existing behavior unless they opt in to a new check. The
+`documentary`, `government_interview` and `education_feature` presets enable
+editorial B-roll and mobile text checks. Run the build with `--dry-run` before
+making or publishing a draft.
+
+- Use `source_id` or `raw_path` on derived B-roll clips to identify the original
+  footage. The adjacent `graded_manifest.json` from `color_grade.py` maps its
+  generated proxies back to the original; for other trimmed proxies use
+  `source_offset_sec` to express the original time corresponding to proxy zero.
+  A repeat needs `allow_reuse: true` on that occurrence. Without a
+  preset, `check_broll_reuse: true` reports repeats as warnings.
+- For deleted dialogue that creates a visible jump cut, use muted B-roll on a
+  higher track across the cut; use `allow_jump_cut: true` on the incoming
+  interview clip only for an intentional jump cut.
+- Use the same `group` on an interview shot and its classroom coverage. When both
+  are tagged, cross-group coverage is a warning; `strict_broll_groups: true` blocks it.
+- `check_mobile_font: true` (or `--check-mobile-font`) warns below 1080p-equivalent
+  sizes 7.5 main title, 4 secondary title and 5 interview caption. Use explicit
+  text roles `main_title`, `secondary_title`, `interview_caption` for custom tracks.
+  Eyebrows, chapter questions and nameplates are not treated as film titles.
+- Use `--dry-run --check-visual` to sample B-roll midpoint frames offline.
+  `--visual-threshold 6` is the default maximum 64-bit dHash Hamming distance.
+  Review matches visually rather than treating them as proven duplicates.
