@@ -22,16 +22,16 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
 from typing import Any
 
 if __package__:
     from .interview_rules import validate_interview_plan
+    from .jy_core import fs_atomic
     from .subtitle_tools import check_cjk_punctuation_font, visual_width
     from .title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
 else:
     from interview_rules import validate_interview_plan
+    from jy_core import fs_atomic
     from subtitle_tools import check_cjk_punctuation_font, visual_width
     from title_rules import TitleRulesError, animation_duration, native_spacing, prepare_title_layout
 
@@ -844,27 +844,12 @@ def _validate_draft_name(draft_name: str, draft_root: Path) -> Path:
 
 def _atomic_publish_draft_dir(staged_dir: Path, target_dir: Path, *, allow_replace: bool) -> None:
     """Atomically publish staged_dir -> target_dir, restoring old target_dir if replacement fails."""
-    if target_dir.exists() and not allow_replace:
-        raise FileExistsError(
-            f"Draft already exists (refusing to overwrite): {target_dir}. "
-            "Use a new draft_name or pass --allow-replace."
-        )
-    backup_dir: Path | None = None
-    if target_dir.exists():
-        backup_dir = target_dir.parent / f".tmp_backup_{os.getpid()}_{int(time.time() * 1000)}_{target_dir.name}"
-        os.replace(target_dir, backup_dir)
-    try:
-        os.replace(staged_dir, target_dir)
-    except Exception:
-        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-            try:
-                os.replace(backup_dir, target_dir)
-            except OSError:
-                pass
-        raise
-    else:
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+    fs_atomic.publish_staged_directory(
+        staged_dir, target_dir, allow_overwrite=allow_replace, ensure_parent=False,
+        backup_prefix=".tmp_backup_",
+        exists_message=(f"Draft already exists (refusing to overwrite): {target_dir}. "
+                        "Use a new draft_name or pass --allow-replace."),
+    )
 
 
 def _validate_hard_cut_tails(segments: list[dict[str, Any]]) -> None:
@@ -1274,7 +1259,7 @@ def build_draft(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         script = draft.ScriptFile(width, height, fps, maintrack_adsorb=True)
     else:
         draft_root.mkdir(parents=True, exist_ok=True)
-        stage_root = Path(tempfile.mkdtemp(prefix=f".tmp_build_{os.getpid()}_", dir=str(draft_root)))
+        stage_root = fs_atomic.create_staging_dir(draft_root, prefix=f".tmp_build_{os.getpid()}_")
         stage_draft_dir = stage_root / draft_name
         folder = draft.DraftFolder(str(stage_root))
         script = folder.create_draft(draft_name, width, height, fps=fps, allow_replace=True)

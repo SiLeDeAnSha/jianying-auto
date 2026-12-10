@@ -27,6 +27,11 @@ import tempfile
 import time
 from typing import Any
 
+if __package__:
+    from .jy_core import draft_io as _draft_io, fs_atomic, media_env
+else:
+    from jy_core import draft_io as _draft_io, fs_atomic, media_env
+
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
@@ -63,43 +68,10 @@ def _default_user_data_root(draft_root: Path | None = None, explicit: str | None
 
 
 def _find_binary(name: str) -> str:
-    env_key = f"JIANYING_{name.upper()}"
-    if os.environ.get(env_key) and Path(os.environ[env_key]).exists():
-        return os.environ[env_key]
-    found = shutil.which(name) or (shutil.which(f"{name}.exe") if IS_WIN else None)
-    if found:
-        return found
-    if IS_MAC:
-        for cand in (
-            f"/opt/homebrew/bin/{name}",
-            f"/usr/local/bin/{name}",
-            f"/Applications/VideoFusion-macOS.app/Contents/Resources/{name}",
-        ):
-            if Path(cand).exists():
-                return cand
-    elif IS_WIN:
-        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
-        for cand in (
-            Path(local_app) / f"Microsoft/WinGet/Links/{name}.exe",
-            Path(f"C:/ffmpeg/bin/{name}.exe"),
-            Path(local_app) / f"JianyingPro/Apps/{name}.exe",
-        ):
-            if cand.exists():
-                return str(cand)
-    raise FileNotFoundError(f"{name} binary not found on PATH or standard install locations.")
+    return media_env.find_jianying_binary(name, is_win=IS_WIN, is_mac=IS_MAC)
 
 
-def _is_plaintext_json(path: Path) -> tuple[bool, Any | None, str]:
-    if not path.exists():
-        return False, None, "missing"
-    raw = path.read_bytes()
-    if not raw.strip():
-        return False, None, "empty"
-    try:
-        data = json.loads(raw.decode("utf-8"))
-        return True, data, "plaintext-json"
-    except Exception:
-        return False, None, "encrypted-or-binary"
+_is_plaintext_json = _draft_io.read_plaintext_json
 
 
 def _resolve_draft_dir(target: str, root: Path) -> Path:
@@ -137,17 +109,7 @@ def cmd_sync_info(args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_media_paths(data: dict[str, Any]) -> list[tuple[str, str]]:
-    materials = data.get("materials") or {}
-    found: list[tuple[str, str]] = []
-    for bucket in ("videos", "audios", "images"):
-        for item in materials.get(bucket) or []:
-            if not isinstance(item, dict):
-                continue
-            path = item.get("path")
-            if isinstance(path, str) and path.strip():
-                found.append((bucket, path))
-    return found
+_collect_media_paths = _draft_io.collect_media_paths
 
 
 def _check_track_overlaps(tracks: list[dict[str, Any]]) -> list[str]:
@@ -232,12 +194,7 @@ _DRAFT_SIDECAR_PATHS = (
 _AUDIO_EXTS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"})
 
 
-def _metadata_dict(path: Path) -> dict[str, Any]:
-    try:
-        obj = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError, RecursionError):
-        return {}
-    return obj if isinstance(obj, dict) else {}
+_metadata_dict = _draft_io.read_metadata_dict
 
 
 def _scalar_id(value: Any) -> str:
@@ -336,18 +293,7 @@ def _find_root_metadata(draft_dir: Path) -> tuple[dict[str, Any], str | None]:
     return {}, None
 
 
-def _is_opaque_draft_file(path: Path) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        with path.open("rb") as fh:
-            head = fh.read(8192).lstrip()
-    except OSError:
-        return False
-    if len(head) < 32 or head.startswith((b"{", b"[", b"\\xef\\xbb\\xbf{", b"\\xef\\xbb\\xbf[")):
-        return False
-    # JianYing 12 opaque files are ASCII/base64 envelopes; also recognize binary.
-    return b"\\x00" in head or re.fullmatch(rb"[A-Za-z0-9+/=_\\-\\r\\n]+", head) is not None
+_is_opaque_draft_file = _draft_io.is_opaque_draft_file
 
 
 def _metadata_number(row: dict[str, Any], *keys: str) -> int | None:
@@ -702,25 +648,10 @@ def _validate_distinct_non_nested_dirs(src: Path, dst: Path, *, action: str) -> 
 
 def _atomic_replace_dir(staged_dir: Path, target_dir: Path, *, allow_overwrite: bool) -> None:
     """Atomically publish staged_dir to target_dir, restoring the previous target if replacement fails."""
-    if target_dir.exists() and not allow_overwrite:
-        raise FileExistsError(f"Target directory already exists: {target_dir} (pass --force to overwrite).")
-    target_dir.parent.mkdir(parents=True, exist_ok=True)
-    backup_dir: Path | None = None
-    if target_dir.exists():
-        backup_dir = target_dir.parent / f".tmp_bak_{os.getpid()}_{int(time.time() * 1000)}_{target_dir.name}"
-        os.replace(target_dir, backup_dir)
-    try:
-        os.replace(staged_dir, target_dir)
-    except Exception:
-        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-            try:
-                os.replace(backup_dir, target_dir)
-            except OSError:
-                pass
-        raise
-    else:
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+    fs_atomic.publish_staged_directory(
+        staged_dir, target_dir, allow_overwrite=allow_overwrite,
+        exists_message=f"Target directory already exists: {target_dir} (pass --force to overwrite).",
+    )
 
 
 def cmd_remap_paths(args: argparse.Namespace) -> int:
@@ -752,7 +683,7 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
             print(f"ERROR: output draft directory already exists: {final_dst} (pass --force to overwrite).", file=sys.stderr)
             return 1
         final_dst.parent.mkdir(parents=True, exist_ok=True)
-        stage_parent = Path(tempfile.mkdtemp(prefix=f".tmp_remap_{os.getpid()}_", dir=str(final_dst.parent)))
+        stage_parent = fs_atomic.create_staging_dir(final_dst.parent, prefix=f".tmp_remap_{os.getpid()}_")
         dst_dir = stage_parent / final_dst.name
         try:
             shutil.copytree(src_dir, dst_dir)
@@ -816,16 +747,14 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
                 if args.in_place and not args.no_backup and fp.exists():
                     shutil.copy2(fp, fp.with_suffix(".json.bak"))
                 tmp_fp = fp.with_suffix(f".json.tmp.{os.getpid()}")
-                tmp_fp.write_text(serialized, encoding="utf-8")
-                os.replace(tmp_fp, fp)
+                fs_atomic.write_text_atomic(fp, serialized, staging_path=tmp_fp)
 
             # Sync draft_content -> draft_info if draft_info was missing or encrypted-stale
             c_path = dst_dir / "draft_content.json"
             i_path = dst_dir / "draft_info.json"
             if content_rewritten_text is not None and "draft_info.json" not in updated_files and (not i_path.exists() or args.force):
                 tmp_i = i_path.with_suffix(f".json.tmp.{os.getpid()}")
-                tmp_i.write_text(content_rewritten_text, encoding="utf-8")
-                os.replace(tmp_i, i_path)
+                fs_atomic.write_text_atomic(i_path, content_rewritten_text, staging_path=tmp_i)
                 updated_files.append("draft_info.json(synced)")
 
             meta_hits = _rewrite_meta_info_paths(dst_dir / "draft_meta_info.json", mapper)
@@ -908,7 +837,7 @@ def cmd_pack_draft(args: argparse.Namespace) -> int:
         )
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    stage_parent = Path(tempfile.mkdtemp(prefix=f".tmp_pack_{os.getpid()}_", dir=str(out_dir.parent)))
+    stage_parent = fs_atomic.create_staging_dir(out_dir.parent, prefix=f".tmp_pack_{os.getpid()}_")
     stage_dir = stage_parent / out_dir.name
     try:
         stage_dir.mkdir(parents=True, exist_ok=True)
@@ -1104,7 +1033,7 @@ def cmd_qc_mp4(args: argparse.Namespace) -> int:
 
     # 1. ffprobe container & stream audit
     pr = subprocess.run(
-        [ffprobe_bin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
+        media_env.ffprobe_command(ffprobe_bin, video_path, json_before_reports=True),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1651,13 +1580,10 @@ def cmd_list_music(args: argparse.Namespace) -> int:
             }
             if ffprobe_bin:
                 proc = subprocess.run(
-                    [
-                        ffprobe_bin,
-                        "-v", "error",
-                        "-show_entries", "format=duration:stream=sample_rate,channels",
-                        "-of", "json",
-                        str(f),
-                    ],
+                    media_env.ffprobe_command(
+                        ffprobe_bin, f, reports=("-show_entries", "format=duration:stream=sample_rate,channels"),
+                        json_option="-of",
+                    ),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

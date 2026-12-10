@@ -32,6 +32,11 @@ import sys
 import tempfile
 from typing import Any
 
+if __package__:
+    from .jy_core import media_env
+else:
+    from jy_core import media_env
+
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
@@ -42,30 +47,7 @@ ALL_MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS
 
 
 def _find_binary(name: str) -> str:
-    env_key = f"JIANYING_{name.upper()}"
-    if os.environ.get(env_key) and Path(os.environ[env_key]).exists():
-        return os.environ[env_key]
-    found = shutil.which(name) or (shutil.which(f"{name}.exe") if IS_WIN else None)
-    if found:
-        return found
-    if IS_MAC:
-        for cand in (
-            f"/opt/homebrew/bin/{name}",
-            f"/usr/local/bin/{name}",
-            f"/Applications/VideoFusion-macOS.app/Contents/Resources/{name}",
-        ):
-            if Path(cand).exists():
-                return cand
-    elif IS_WIN:
-        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
-        for cand in (
-            Path(local_app) / f"Microsoft/WinGet/Links/{name}.exe",
-            Path(f"C:/ffmpeg/bin/{name}.exe"),
-            Path(local_app) / f"JianyingPro/Apps/{name}.exe",
-        ):
-            if cand.exists():
-                return str(cand)
-    raise FileNotFoundError(f"{name} binary not found on PATH or standard install locations.")
+    return media_env.find_jianying_binary(name, is_win=IS_WIN, is_mac=IS_MAC)
 
 
 def _emit(payload: dict[str, Any], code: int = 0) -> int:
@@ -74,19 +56,7 @@ def _emit(payload: dict[str, Any], code: int = 0) -> int:
 
 
 def _parse_fps(rate_str: str | None) -> float:
-    if not rate_str or rate_str in ("0/0", "N/A"):
-        return 0.0
-    if "/" in rate_str:
-        num, den = rate_str.split("/", 1)
-        try:
-            d = float(den)
-            return round(float(num) / d, 3) if d else 0.0
-        except ValueError:
-            return 0.0
-    try:
-        return round(float(rate_str), 3)
-    except ValueError:
-        return 0.0
+    return media_env.parse_probe_rate(rate_str)
 
 
 def _collect_inputs(paths: list[str], exts: set[str], recursive: bool = True) -> list[Path]:
@@ -95,7 +65,7 @@ def _collect_inputs(paths: list[str], exts: set[str], recursive: bool = True) ->
     for raw in paths:
         p = Path(raw).expanduser()
         if p.is_file():
-            rp = p.resolve()
+            rp = media_env.source_path(p, expand_user=False)
             if rp not in seen:
                 seen.add(rp)
                 result.append(rp)
@@ -103,7 +73,7 @@ def _collect_inputs(paths: list[str], exts: set[str], recursive: bool = True) ->
             iterator = p.rglob("*") if recursive else p.glob("*")
             for child in sorted(iterator):
                 if child.is_file() and not child.name.startswith(".") and child.suffix.lower() in exts:
-                    rp = child.resolve()
+                    rp = media_env.source_path(child, expand_user=False)
                     if rp not in seen:
                         seen.add(rp)
                         result.append(rp)
@@ -113,64 +83,7 @@ def _collect_inputs(paths: list[str], exts: set[str], recursive: bool = True) ->
 
 
 def probe_file(path: Path, ffprobe_bin: str) -> dict[str, Any]:
-    cmd = [
-        ffprobe_bin,
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        str(path),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        return {"path": str(path), "name": path.name, "ok": False, "error": proc.stderr.strip()}
-    data = json.loads(proc.stdout or "{}")
-    fmt = data.get("format") or {}
-    streams = data.get("streams") or []
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
-
-    duration = 0.0
-    for cand in (fmt.get("duration"), (v_stream or {}).get("duration"), (a_stream or {}).get("duration")):
-        if cand not in (None, "N/A"):
-            try:
-                duration = round(float(cand), 3)
-                break
-            except ValueError:
-                pass
-
-    info: dict[str, Any] = {
-        "path": str(path),
-        "name": path.name,
-        "ok": True,
-        "size_bytes": path.stat().st_size if path.exists() else 0,
-        "duration_sec": duration,
-        "bit_rate_kbps": round(float(fmt.get("bit_rate", 0)) / 1000.0, 1) if fmt.get("bit_rate") else 0.0,
-        "has_video": v_stream is not None,
-        "has_audio": a_stream is not None,
-    }
-    if v_stream:
-        fps = _parse_fps(v_stream.get("avg_frame_rate")) or _parse_fps(v_stream.get("r_frame_rate"))
-        info.update(
-            {
-                "width": int(v_stream.get("width") or 0),
-                "height": int(v_stream.get("height") or 0),
-                "fps": fps,
-                "video_codec": v_stream.get("codec_name"),
-                "pix_fmt": v_stream.get("pix_fmt"),
-            }
-        )
-    if a_stream:
-        info.update(
-            {
-                "audio_codec": a_stream.get("codec_name"),
-                "sample_rate": int(a_stream.get("sample_rate") or 0),
-                "channels": int(a_stream.get("channels") or 0),
-            }
-        )
-    return info
+    return media_env.probe_media_file(path, ffprobe_bin, run=subprocess.run, parse_fps=_parse_fps)
 
 
 def cmd_probe(args: argparse.Namespace) -> int:

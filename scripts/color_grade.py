@@ -20,6 +20,11 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+if __package__:
+    from .jy_core import media_env
+else:
+    from jy_core import media_env
+
 # The plan builder is canonical for timing and source resolution.
 from build_from_plan import _compute_seg_timing, _resolve_media_path
 
@@ -76,8 +81,10 @@ def _duration(raw: Any) -> float | None:
 
 
 def _probe(ffprobe: str, path: Path) -> Video:
-    data = json.loads(_run([ffprobe, "-v", "error", "-select_streams", "v:0",
-                            "-show_streams", "-show_format", "-of", "json", str(path)]))
+    data = json.loads(_run(media_env.ffprobe_command(
+        ffprobe, path, input_options=("-select_streams", "v:0"),
+        reports=("-show_streams", "-show_format"), json_option="-of",
+    )))
     if not data.get("streams"):
         raise ValueError(f"No video stream in {path.name}")
     stream = data["streams"][0]

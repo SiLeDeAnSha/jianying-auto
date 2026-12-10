@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
-import errno
 import hashlib
 import io
 import json
@@ -14,9 +13,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any
+
+if __package__ and "." in __package__:
+    from ..jy_core import fs_atomic
+else:
+    from jy_core import fs_atomic
 
 from . import core
 from .core import (
@@ -138,38 +141,10 @@ def _publish_new_export(source: Path, target: Path) -> Path:
     if source.resolve() == target.resolve():
         return source
     _require_new_export_path(target, at="destination")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".jy-publish-", dir=target.parent) as tmp:
-        staged = Path(tmp) / target.name
-        shutil.copy2(source, staged)
-        try:
-            os.link(staged, target)
-        except FileExistsError as exc:
-            raise UIError(f"Destination appeared during export; it was not overwritten: {target}. New render retained at {source}.") from exc
-        except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EXDEV, errno.EACCES):
-                raise
-            created = False
-            try:
-                with target.open("xb") as out:
-                    created = True
-                    with staged.open("rb") as data:
-                        shutil.copyfileobj(data, out, length=1024 * 1024)
-                    out.flush()
-                    os.fsync(out.fileno())
-            except FileExistsError as collision:
-                raise UIError(f"Destination appeared during export; it was not overwritten: {target}. New render retained at {source}.") from collision
-            except BaseException:
-                if created:
-                    target.unlink(missing_ok=True)
-                raise
-    # Only remove the separate render after complete publication. An inability to
-    # clean up a duplicate must not invalidate the already verified user output.
     try:
-        source.unlink()
-    except OSError:
-        pass
-    return target
+        return fs_atomic.publish_new_file(source, target)
+    except fs_atomic.DestinationExistsError as exc:
+        raise UIError(f"Destination appeared during export; it was not overwritten: {target}. New render retained at {source}.") from exc
 
 
 def _backup_existing_output(path: Path | None) -> Path | None:
@@ -582,7 +557,7 @@ def _export_via_pyjianying_win(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     _require_new_export_path(out_file, at="destination")
     t0 = time.time()
-    staging_dir = Path(tempfile.mkdtemp(prefix=".jy-render-", dir=out_dir))
+    staging_dir = fs_atomic.create_staging_dir(out_dir, prefix=".jy-render-")
     render = staging_dir / out_file.name
     verified = published = False
     try:

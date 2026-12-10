@@ -17,11 +17,15 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
 from typing import Any
+
+if __package__:
+    from .jy_core import draft_io as _draft_io, media_env
+else:
+    from jy_core import draft_io as _draft_io, media_env
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -76,119 +80,20 @@ PROFILE_TIERS: dict[str, dict[str, Any]] = {
 
 
 def _profile_path(explicit: str | None = None) -> Path:
-    if explicit:
-        return Path(explicit).expanduser()
-    env_p = os.environ.get("JIANYING_AUTO_PROFILE_PATH")
-    if env_p:
-        return Path(env_p).expanduser()
-    return Path.home() / ".jianying-auto/profile.json"
+    return media_env.profile_path(explicit)
 
 
 def _detect_ram_gb() -> float | None:
-    try:
-        if IS_MAC:
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
-            return round(int(out) / (1024 ** 3), 1)
-        if IS_WIN:
-            class _MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            st = _MEMORYSTATUSEX()
-            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                return round(st.ullTotalPhys / (1024 ** 3), 1)
-        meminfo = Path("/proc/meminfo")
-        if meminfo.is_file():
-            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    return round(kb / (1024 ** 2), 1)
-    except Exception:
-        pass
-    return None
+    return media_env.detect_ram_gb(is_mac=IS_MAC, is_win=IS_WIN, check_output=subprocess.check_output)
 
 
 def _detect_gpus() -> tuple[list[str], bool]:
-    names: list[str] = []
-    try:
-        if IS_MAC:
-            out = subprocess.check_output(
-                ["system_profiler", "SPDisplaysDataType"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=6,
-            )
-            for line in out.splitlines():
-                s = line.strip()
-                if s.startswith("Chipset Model:"):
-                    nm = s.split(":", 1)[1].strip()
-                    if nm:
-                        names.append(nm)
-        elif IS_WIN:
-            proc = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join \"`n\"",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=6,
-            )
-            if proc.returncode == 0:
-                names = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    except Exception:
-        pass
-
-    discrete_tokens = ("rtx", "gtx", "geforce", "quadro", "radeon rx", "radeon pro", "arc a", "arc b", "nvidia", "titan")
-    integrated_tokens = ("uhd", "intel hd", "iris", "microsoft basic", "virtual", "parsec", "vmware")
-    has_discrete = False
-    for nm in names:
-        low = nm.lower()
-        if any(tok in low for tok in discrete_tokens) and not any(tok in low for tok in integrated_tokens):
-            has_discrete = True
-            break
-    return names, has_discrete
+    return media_env.detect_gpus(is_mac=IS_MAC, is_win=IS_WIN, run=subprocess.run, check_output=subprocess.check_output)
 
 
 def _detect_ffmpeg_hwaccels() -> list[str]:
-    ff = shutil.which("ffmpeg")
-    if not ff and IS_MAC:
-        for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/Applications/VideoFusion-macOS.app/Contents/Resources/ffmpeg"):
-            if Path(cand).exists():
-                ff = cand
-                break
-    if not ff:
-        return []
-    try:
-        proc = subprocess.run([ff, "-hide_banner", "-hwaccels"], capture_output=True, text=True, timeout=4)
-        if proc.returncode != 0:
-            return []
-        accels: list[str] = []
-        started = False
-        for line in proc.stdout.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if s.lower().startswith("hardware acceleration"):
-                started = True
-                continue
-            if started:
-                accels.append(s)
-        return accels
-    except Exception:
-        return []
+    ff = media_env.find_path_binary("ffmpeg", is_mac=IS_MAC, mac_fallbacks=media_env.mac_jianying_binary_paths("ffmpeg"))
+    return media_env.probe_ffmpeg_hwaccels(ff, run=subprocess.run)
 
 
 def probe_hardware(draft_dir: Path | None = None) -> dict[str, Any]:
@@ -220,37 +125,7 @@ def probe_hardware(draft_dir: Path | None = None) -> dict[str, Any]:
 
 
 def recommend_profile(hw: dict[str, Any]) -> tuple[str, list[str]]:
-    cores = int(hw.get("cpu_cores_logical") or 2)
-    ram = hw.get("ram_gb")
-    apple_silicon = bool(hw.get("apple_silicon"))
-    discrete = bool(hw.get("has_discrete_gpu"))
-    hwaccels = [str(x).lower() for x in (hw.get("ffmpeg_hwaccels") or [])]
-    has_vt = apple_silicon and ("videotoolbox" in hwaccels or not hwaccels)
-    reasons: list[str] = []
-
-    if ram is not None and ram <= 10.0 and not has_vt:
-        reasons.append(f"RAM {ram} GB (<= 10 GB, no Apple Silicon Media Engine)")
-    if cores <= 4:
-        reasons.append(f"CPU logical cores = {cores} (<= 4)")
-    if not apple_silicon and not discrete and (ram is None or ram <= 16.0):
-        reasons.append("No discrete GPU or Apple Silicon detected with <= 16 GB RAM")
-    if reasons:
-        return "lite", reasons
-
-    if (ram is not None and ram >= 24.0) and cores >= 8 and (apple_silicon or discrete):
-        accel_label = "Apple Silicon unified GPU" if apple_silicon else "Discrete GPU"
-        return "performance", [f"RAM {ram} GB (>= 24 GB)", f"CPU {cores} cores (>= 8)", accel_label]
-
-    std_reasons = [f"CPU {cores} cores"]
-    if ram is not None:
-        std_reasons.append(f"RAM {ram} GB")
-    if has_vt:
-        std_reasons.append("Apple Silicon + VideoToolbox hardware engine")
-    elif discrete:
-        std_reasons.append("Discrete GPU")
-    else:
-        std_reasons.append("Integrated GPU")
-    return "standard", std_reasons
+    return media_env.recommend_profile(hw)
 
 
 def load_saved_profile(profile_path: Path | None = None) -> dict[str, Any] | None:
@@ -359,29 +234,13 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
-def _json_state(path: Path) -> str:
-    if not path.exists():
-        return "missing"
-    try:
-        json.loads(path.read_bytes().decode("utf-8"))
-        return "plaintext"
-    except Exception:
-        return "encrypted"
+_json_state = _draft_io.audit_json_state
 
 
-_DRAFT_PLACEHOLDER_RE = re.compile(r"^##_draftpath_placeholder_[^#]+##[\\/]*")
+_DRAFT_PLACEHOLDER_RE = _draft_io.DRAFT_PLACEHOLDER_RE
 
 
-def _extract_strings_from_obj(obj: Any, out: list[str]) -> None:
-    if isinstance(obj, str):
-        if obj.strip():
-            out.append(obj.strip())
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            _extract_strings_from_obj(v, out)
-    elif isinstance(obj, list):
-        for v in obj:
-            _extract_strings_from_obj(v, out)
+_extract_strings_from_obj = _draft_io.extract_strings_from_obj
 
 
 def _collect_draft_referenced_paths(
@@ -389,74 +248,13 @@ def _collect_draft_referenced_paths(
     *,
     scope_root: Path | None = None,
 ) -> tuple[set[Path], bool]:
-    """Collect resolved file/dir paths under scope_root (or draft_path) referenced by plaintext draft JSONs.
-
-    Returns (known references, full timeline visibility). Never treat an older plaintext
-    draft_content.json as proof of the current timeline while saved draft_info.json is opaque.
-    An unreadable nested timeline likewise makes references incomplete.
-    """
-    draft_resolved = draft_path.resolve()
-    scope_resolved = (scope_root or draft_path).resolve()
-    json_candidates = [
-        draft_path / "draft_content.json",
-        draft_path / "draft_info.json",
-        draft_path / "draft_meta_info.json",
-    ]
-    tl_root = draft_path / "Timelines"
-    if tl_root.is_dir():
-        for p in tl_root.rglob("*.json"):
-            if p.name in ("draft_content.json", "draft_info.json"):
-                json_candidates.append(p)
-
-    can_inspect_primary = False
-    has_opaque_timeline = False
-    raw_strings: list[str] = []
-    for jp in json_candidates:
-        if not jp.exists() and not jp.is_symlink():
-            continue
-        is_timeline = jp.name in ("draft_content.json", "draft_info.json")
-        try:
-            data = json.loads(jp.read_text(encoding="utf-8-sig"))
-            if not isinstance(data, dict):
-                raise ValueError("draft JSON is not an object")
-        except (OSError, UnicodeError, ValueError, RecursionError):
-            has_opaque_timeline |= is_timeline
-            continue
-        if is_timeline and jp.parent == draft_path:
-            can_inspect_primary = True
-        _extract_strings_from_obj(data, raw_strings)
-
-    referenced: set[Path] = set()
-    for raw in raw_strings:
-        cand_strs: list[str] = []
-        if _DRAFT_PLACEHOLDER_RE.match(raw):
-            rel = _DRAFT_PLACEHOLDER_RE.sub("", raw).replace("\\", "/")
-            if rel:
-                cand_strs.append(str(draft_resolved / rel))
-        elif "/" in raw or "\\" in raw:
-            cand_strs.append(raw)
-        for cs in cand_strs:
-            try:
-                p = Path(cs)
-                if not p.is_absolute():
-                    p = draft_resolved / cs.replace("\\", "/")
-                res = p.resolve()
-                if res.is_relative_to(scope_resolved) and res.exists():
-                    referenced.add(res)
-            except Exception:
-                continue
-    return referenced, can_inspect_primary and not has_opaque_timeline
+    return _draft_io.collect_draft_referenced_paths(
+        draft_path, scope_root=scope_root, extract_strings=_extract_strings_from_obj,
+        placeholder_pattern=_DRAFT_PLACEHOLDER_RE,
+    )
 
 
-def _is_path_referenced(target: Path, referenced: set[Path]) -> bool:
-    try:
-        res = target.resolve()
-    except OSError:
-        res = target
-    for ref in referenced:
-        if res == ref or res.is_relative_to(ref) or ref.is_relative_to(res):
-            return True
-    return False
+_is_path_referenced = _draft_io.is_path_referenced
 
 
 def _prune_cache_subdir(
@@ -849,8 +647,8 @@ def main() -> int:
         "pyJianYingDraft_version": pyjd_ver,
         "pyJianYingDraft": f"{draft.__file__} (ISWIN={draft.ISWIN})",
         "pymediainfo_can_parse": MediaInfo.can_parse(),
-        "ffmpeg": shutil.which("ffmpeg"),
-        "ffprobe": shutil.which("ffprobe"),
+        "ffmpeg": media_env.find_path_binary("ffmpeg"),
+        "ffprobe": media_env.find_path_binary("ffprobe"),
         "cua_driver": cua_bin,
         "jianying_app": _find_jianying_app(),
         "draft_dir_exists": draft_dir.is_dir(),

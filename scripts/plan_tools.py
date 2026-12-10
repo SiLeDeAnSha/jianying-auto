@@ -20,7 +20,6 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 IS_WIN = sys.platform == "win32"
@@ -28,6 +27,11 @@ IS_WIN = sys.platform == "win32"
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+
+if __package__:
+    from .jy_core import fs_atomic
+else:
+    from jy_core import fs_atomic
 
 
 def _emit(payload: dict[str, Any], code: int = 0) -> int:
@@ -377,13 +381,8 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
         },
     }
 
-    fd, staged_name = tempfile.mkstemp(prefix=".plan_swap_", suffix=".json", dir=out_plan_path.parent)
-    staged = Path(staged_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
+    with fs_atomic.staged_text(out_plan_path, payload, prefix=".plan_swap_", suffix=".json",
+                               newline="\n", sync=True) as staged:
         if args.build:
             builder = SCRIPTS_DIR / "build_from_plan.py"
             cmd = [sys.executable, str(builder), "--plan", str(staged)]
@@ -410,11 +409,9 @@ def cmd_replace_shot(args: argparse.Namespace) -> int:
             raise RuntimeError(f"Plan destination changed while building; not overwriting {out_plan_path}")
         if expected_destination is not None and not IS_WIN:
             os.chmod(staged, stat.S_IMODE(out_plan_path.stat().st_mode))
-        os.replace(staged, out_plan_path)
+        fs_atomic.publish_staged_file(staged, out_plan_path)
         result["plan_written"] = str(out_plan_path)
         return _emit(result)
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 def cmd_suggest_alternatives(args: argparse.Namespace) -> int:

@@ -20,6 +20,11 @@ import tempfile
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+if __package__:
+    from .jy_core import media_env
+else:
+    from jy_core import media_env
+
 
 class CoverError(ValueError):
     pass
@@ -75,7 +80,7 @@ def finite_number(value, default=None):
 
 
 def local_file(path: Path) -> Path:
-    path = path.expanduser().resolve()
+    path = media_env.source_path(path)
     if not path.is_file():
         raise CoverError(f"Input file not found: {path}")
     return path
@@ -127,13 +132,14 @@ def pick_times(windows: list[tuple[float, float]], limit: int) -> list[tuple[flo
 
 def capture_candidates(source: Path, staging: Path, source_no: int, args) -> dict:
     local = ["-protocol_whitelist", "file,pipe"]
-    probe = run([args.ffprobe, "-v", "error", *local, "-show_streams", "-show_format",
-                 "-of", "json", str(source)])
+    probe = run(media_env.ffprobe_command(
+        args.ffprobe, source, input_options=local,
+        reports=("-show_streams", "-show_format"), json_option="-of",
+    ))
     meta = json.loads(probe.stdout)
     streams = meta.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"
-                  and not s.get("disposition", {}).get("attached_pic")), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    video = media_env.first_stream(streams, "video", exclude_attached_picture=True)
+    audio = media_env.first_stream(streams, "audio")
     record = {"source": str(source), "status": "ok", "candidates": []}
     if video is None or audio is None:
         record["status"] = "missing_video" if video is None else "missing_audio"

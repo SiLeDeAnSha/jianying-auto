@@ -14,11 +14,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import sys
 from typing import Any
 
@@ -26,6 +24,11 @@ IS_WIN = sys.platform == "win32"
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+
+if __package__:
+    from .jy_core import fs_atomic
+else:
+    from jy_core import fs_atomic
 
 SHOT_TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "航拍": ("航拍", "无人机", "俯拍", "全景", "大景", "飞入", "拉远", "drone", "dji_fly"),
@@ -292,17 +295,14 @@ def cmd_annotate(args: argparse.Namespace) -> int:
         updated.append(target["id"])
 
     if updated:
-        fd, filename = tempfile.mkstemp(prefix=f".{cat_path.name}.", suffix=".tmp", dir=cat_path.parent)
-        temp = Path(filename)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(catalog, f, ensure_ascii=False, indent=2)
+        def write_catalog(handle):
+            json.dump(catalog, handle, ensure_ascii=False, indent=2)
+
+        with fs_atomic.staged_text(cat_path, write_catalog) as temp:
             temp.chmod(cat_path.stat().st_mode & 0o777)
             if cat_path.read_bytes() != original:
                 return _emit({"ok": False, "error": "Catalog changed since read; retry the update."}, code=1)
-            os.replace(temp, cat_path)
-        finally:
-            temp.unlink(missing_ok=True)
+            fs_atomic.publish_staged_file(temp, cat_path)
     return _emit({"ok": True, "catalog": str(cat_path), "updated_count": len(updated), "updated": updated, "not_found": []})
 
 
