@@ -179,8 +179,31 @@ def _verify_batch_resume_draft_identity(
             )
     return live
 
+def _require_batch_identity(expected: str | None, *, pid: int | None = None) -> dict[str, Any]:
+    """Never substitute a requested name for unreadable live editor evidence."""
+    try:
+        identity = _detect_editor_draft_identity(pid=pid, include_fingerprint=True)
+    except FocusYieldedError:
+        raise
+    except Exception as exc:
+        raise TimelineSafetyError(f"Cannot verify active draft: {exc}") from exc
+    name = str(identity.get("draft_name") or "").strip()
+    if not name or identity.get("draft_name_verified") is False or (expected and name != expected):
+        raise TimelineSafetyError(f"Cannot verify draft identity: expected {expected!r}, observed {name!r}.")
+    return identity
+
+
+def _standalone_export(step: dict[str, Any]) -> bool:
+    # This backend opens its own named draft and does not use a CUA editor session.
+    if step["op"] != "export" or not step.get("draft"):
+        return False
+    backend = str(step.get("backend", "auto")).lower().strip()
+    return backend == "pyjianying" or (
+        backend == "auto" and core.IS_WIN and not (Path(core.CUA_BIN).exists() or shutil.which(core.CUA_BIN))
+    )
+
+
 def _dispatch_batch_step(step: dict[str, Any], default_wait: float = 25.0) -> dict[str, Any]:
-    pass
     op = step["op"]
     if op == "sleep":
         sec = float(step.get("seconds", 0.5))
@@ -203,7 +226,12 @@ def _dispatch_batch_step(step: dict[str, Any], default_wait: float = 25.0) -> di
     )
     try:
         if guard and not core.IS_WIN:
-            before = _detect_editor_draft_identity()
+            try:
+                before = _detect_editor_draft_identity()
+            except FocusYieldedError:
+                raise
+            except Exception as exc:
+                raise TimelineSafetyError("Could not verify timeline before the inspector step.") from exc
             if not before.get("total_tc"):
                 raise TimelineSafetyError("Could not read timeline duration before the inspector step.")
         if op == "restart":
@@ -428,25 +456,36 @@ def cmd_batch(args: argparse.Namespace) -> int:
             resume_identity_verified = True
 
         try:
-            res = _dispatch_batch_step(step, default_wait=default_wait)
+            # A step-local draft would otherwise open and edit in a single call,
+            # leaving no chance to verify the actual editor between those operations.
+            action = step
+            standalone = _standalone_export(step)
+            if step["op"] not in ("open", "restart", "sleep") and not standalone:
+                if step.get("draft"):
+                    expected_draft = str(step["draft"]).strip()
+                    opened = _dispatch_batch_step(
+                        {"op": "open", "draft": expected_draft, "wait": step.get("wait", default_wait)},
+                        default_wait=default_wait,
+                    )
+                    draft_identity = _require_batch_identity(expected_draft, pid=opened.get("pid"))
+                    action = dict(step, draft=None)
+                elif step["op"] not in ("seek", "zoom-fit"):
+                    # A sleep, manual editor switch or restart can invalidate an earlier check.
+                    draft_identity = _require_batch_identity(expected_draft)
+                    expected_draft = draft_identity["draft_name"]
+            res = _dispatch_batch_step(action, default_wait=default_wait)
             if step["op"] == "open":
                 expected_draft = str(step["draft"]).strip()
-                try:
-                    draft_identity = _detect_editor_draft_identity(
-                        pid=res.get("pid") if isinstance(res, dict) else None,
-                    )
-                    if not draft_identity.get("draft_name"):
-                        draft_identity["draft_name"] = expected_draft
-                except Exception:
-                    draft_identity = {"draft_name": expected_draft, "timeline_clips": [], "total_tc": None}
+                draft_identity = _require_batch_identity(expected_draft, pid=res.get("pid"))
                 resume_identity_verified = True
-            elif draft_identity is None and step["op"] not in ("restart", "sleep"):
-                try:
-                    draft_identity = _detect_editor_draft_identity()
-                    if not expected_draft and draft_identity.get("draft_name"):
-                        expected_draft = str(draft_identity["draft_name"])
-                except Exception:
-                    pass
+            elif step["op"] == "restart" or standalone:
+                if standalone:
+                    expected_draft = str(step["draft"]).strip()
+                draft_identity = None
+                resume_identity_verified = False
+            elif draft_identity is None and step["op"] != "sleep":
+                draft_identity = _require_batch_identity(expected_draft)
+                expected_draft = draft_identity["draft_name"]
 
             completed_indices.add(idx)
             entry = {"index": idx, "label": label, "op": step["op"], "ok": True, "result": res}
@@ -469,8 +508,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
             failed_steps.append(err_entry)
             step_results = [r for r in step_results if r.get("index") != idx]
             step_results.append(err_entry)
-            _save_ckpt(failed_at=label, safety_stop=isinstance(exc, TimelineSafetyError))
-            if isinstance(exc, TimelineSafetyError) or not args.continue_on_error:
+            stop = isinstance(exc, TimelineSafetyError) or step["op"] in ("open", "restart") or bool(step.get("draft"))
+            _save_ckpt(failed_at=label, safety_stop=stop)
+            if stop or not args.continue_on_error:
                 return _emit(
                     {
                         "ok": False,
@@ -655,7 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--dry-run", action="store_true", help="Validate batch ops JSON and print execution plan without touching JianyingPro.")
     p_bt.add_argument("--resume", action="store_true", help="Skip steps already recorded in the matching checkpoint file.")
     p_bt.add_argument("--checkpoint", help="Optional custom checkpoint JSON path (default: <ops>.checkpoint.json).")
-    p_bt.add_argument("--continue-on-error", action="store_true", help="Continue remaining steps if a non-Focus-Guard step fails.")
+    p_bt.add_argument("--continue-on-error", action="store_true", help="Continue after ordinary failures only; setup and draft safety failures always stop.")
     p_bt.set_defaults(func=cmd_batch)
 
     return p

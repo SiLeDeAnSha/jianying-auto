@@ -654,6 +654,41 @@ def _atomic_replace_dir(staged_dir: Path, target_dir: Path, *, allow_overwrite: 
     )
 
 
+def _remap_timelines(root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Read every authoritative timeline before starting any write, even with --force."""
+    names = ("draft_content.json", "draft_info.json")
+    candidates = [root / name for name in names]
+    nested = root / "Timelines"
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    if nested.is_symlink():
+        raise ValueError(f"Refusing linked timelines: {nested}")
+    if nested.exists():
+        for base, dirs, files in os.walk(nested, onerror=fail):
+            for child in dirs:
+                if (Path(base) / child).is_symlink():
+                    raise ValueError(f"Refusing linked timeline: {Path(base) / child}")
+            candidates.extend(Path(base) / name for name in names if name in files or name in dirs)
+
+    timelines = []
+    for fp in candidates:
+        if fp.is_symlink():
+            raise ValueError(f"Refusing linked timeline: {fp}")
+        try:
+            fp.stat()
+        except FileNotFoundError:
+            if fp.parent == root:
+                continue
+            raise
+        ok, data, state = _is_plaintext_json(fp)
+        if not ok or not isinstance(data, dict):
+            raise ValueError(f"{fp} is {state}; cannot remap an encrypted or invalid timeline")
+        timelines.append((fp, data))
+    return timelines
+
+
 def cmd_remap_paths(args: argparse.Namespace) -> int:
     src_dir = _resolve_draft_dir(args.draft, Path(args.root).expanduser())
     if not args.map:
@@ -711,16 +746,15 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
         # Prepare all rewritten JSON payloads in memory first so --in-place NEVER mutates disk if --check-exists fails
         pending_writes: list[tuple[Path, str]] = []
         content_rewritten_text: str | None = None
-        for fname in ("draft_content.json", "draft_info.json"):
-            fp = dst_dir / fname
-            if not fp.exists():
-                continue
-            ok, data, state = _is_plaintext_json(fp)
-            if not ok or not isinstance(data, dict):
-                if fname == "draft_info.json" and (dst_dir / "draft_content.json").exists():
-                    continue
-                print(f"ERROR: {fp} is {state} (cannot remap encrypted JSON).", file=sys.stderr)
-                return 2
+        try:
+            timelines = _remap_timelines(dst_dir)
+            if stage_parent is not None and final_dst.exists():
+                _remap_timelines(final_dst)  # --force does not authorize replacing opaque timelines.
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        for fp, data in timelines:
+            fname = fp.relative_to(dst_dir).as_posix()
             res = _rewrite_draft_json_paths(data, mapper)
             serialized = json.dumps(data, ensure_ascii=False)
             pending_writes.append((fp, serialized))
@@ -730,7 +764,7 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
             all_remapped.extend(res["remapped"])
             all_unmapped.update(res["unmapped"])
 
-        if not updated_files:
+        if not {"draft_content.json", "draft_info.json"}.intersection(updated_files):
             print(f"ERROR: no plaintext draft_content.json / draft_info.json found in {final_dst}.", file=sys.stderr)
             return 1
 
@@ -749,12 +783,11 @@ def cmd_remap_paths(args: argparse.Namespace) -> int:
                 tmp_fp = fp.with_suffix(f".json.tmp.{os.getpid()}")
                 fs_atomic.write_text_atomic(fp, serialized, staging_path=tmp_fp)
 
-            # Sync draft_content -> draft_info if draft_info was missing or encrypted-stale
-            c_path = dst_dir / "draft_content.json"
-            i_path = dst_dir / "draft_info.json"
-            if content_rewritten_text is not None and "draft_info.json" not in updated_files and (not i_path.exists() or args.force):
-                tmp_i = i_path.with_suffix(f".json.tmp.{os.getpid()}")
-                fs_atomic.write_text_atomic(i_path, content_rewritten_text, staging_path=tmp_i)
+            # Only synthesize a missing primary, never replace a newly appeared timeline.
+            if content_rewritten_text is not None and "draft_info.json" not in updated_files:
+                i_path = dst_dir / "draft_info.json"
+                with fs_atomic.staged_text(i_path, content_rewritten_text) as staged:
+                    fs_atomic.publish_new_file(staged, i_path)
                 updated_files.append("draft_info.json(synced)")
 
             meta_hits = _rewrite_meta_info_paths(dst_dir / "draft_meta_info.json", mapper)
@@ -1804,7 +1837,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--in-place", action="store_true", help="Modify draft JSON files in place (creates .bak by default).")
     p_rm.add_argument("--no-backup", action="store_true", help="Skip .bak files when using --in-place.")
     p_rm.add_argument("--check-exists", action="store_true", help="Check whether remapped paths exist on current host.")
-    p_rm.add_argument("--force", action="store_true", help="Overwrite existing output dir or stale draft_info.json.")
+    p_rm.add_argument("--force", action="store_true", help="Overwrite an existing output directory, never an unreadable timeline.")
     p_rm.add_argument("--json", action="store_true", help="Print JSON output.")
     p_rm.set_defaults(func=cmd_remap_paths)
 

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -129,6 +130,35 @@ def write_json_atomic(target: Path, payload: object, *, staging_path: Path | Non
     write_text_atomic(target, json.dumps(payload, **json_options), staging_path=staging_path)
 
 
+def _rename_exclusive(source: Path, target: Path) -> None:
+    """One OS operation: never replace even an empty destination directory."""
+    if os.name == "nt":
+        os.rename(source, target)  # Windows rename always refuses an existing target.
+        return
+
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if b"\0" in src or b"\0" in dst:
+        raise ValueError("Embedded null byte in path")
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename = libc.renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        args = (src, dst, 0x00000004)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        args = (-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "Exclusive rename unavailable; refusing unsafe publication", target)
+    rename.restype = ctypes.c_int
+    if rename(*args) != 0:
+        code = ctypes.get_errno()
+        if code in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError(code, os.strerror(code), target)
+        raise OSError(code, os.strerror(code), target)
+
+
 def publish_staged_directory(
     staged: Path,
     target: Path,
@@ -139,10 +169,14 @@ def publish_staged_directory(
     ensure_parent: bool = True,
 ) -> None:
     """Publish a directory while keeping the previous target available for rollback."""
-    if target.exists() and not allow_overwrite:
-        raise FileExistsError(exists_message)
     if ensure_parent:
         target.parent.mkdir(parents=True, exist_ok=True)
+    if not allow_overwrite:
+        try:
+            _rename_exclusive(staged, target)
+        except FileExistsError as exc:
+            raise FileExistsError(exists_message) from exc
+        return
     backup: Path | None = None
     if target.exists():
         backup = target.parent / f"{backup_prefix}{os.getpid()}_{int(time.time() * 1000)}_{target.name}"
