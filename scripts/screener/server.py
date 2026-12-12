@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 import json
@@ -45,15 +46,77 @@ from .webui_template import (
 
 from .runner import NO_NEW_RESULTS, ScanSettings, run_screening, write_catalog_updates
 
+@lru_cache(maxsize=12)
+def _read_run(path, version):
+    # Shared, read-only. A replace or rewrite changes the version key.
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    return data, {it["clip_id"]:it for it in data.get("items", []) if it.get("clip_id")}
+
+
+def _snapshot(path):
+    st = path.stat()
+    return _read_run(path, (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+
+
+@lru_cache(maxsize=12)
+def _moves(path, version):
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    root = Path(raw["target_dir"])
+    result = {}
+    for row in raw["items"]:
+        key = row["file"]
+        result[key] = None if key in result else (root, Path(row["new_path"]), float(row["size_mb"]))
+    return result
+
+
+def resolve_original(item, run_dir):
+    """Respect explicit moves within the source folder. Never guess from a basename."""
+    original = Path(item["abs_path"])
+    if original.is_file() or original.name != item.get("file") or not original.is_absolute():
+        return original
+    try:
+        path = run_dir / "ab_folder_manifest.json"
+        st = path.stat()
+        row = _moves(path, (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)).get(original.name)
+        if row:
+            root, candidate, mb = row
+            if (root.parent == original.parent and root.name not in ("", ".", "..")
+                    and candidate == root / original.name and candidate.is_file()
+                    and not root.is_symlink() and not candidate.is_symlink()
+                    and mb == float(item["size_mb"])
+                    and abs(candidate.stat().st_size / 1048576 - mb) <= 0.00501):
+                return candidate
+    except (OSError, KeyError, ValueError, TypeError, OverflowError):
+        pass
+    return original
+
+
+def _review_payload(path):
+    raw, _ = _snapshot(path)
+    items = []
+    for it in raw.get("items") or []:
+        if it.get("abs_path"):
+            file = resolve_original(it, path.parent)
+            it = dict(it, abs_path=str(file), source_missing=not file.is_file())
+        items.append(it)
+    return dict(raw, items=items)
+
+
 def _list_runs(runs_root: Path) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
     if not runs_root.exists():
         return runs
-    for child in sorted(runs_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+    entries = []
+    for child in runs_root.iterdir():
+        try:
+            entries.append((child.stat().st_mtime, child))
+        except OSError:
+            continue
+    for _, child in sorted(entries, reverse=True):
         raw_p = child / "raw_decisions.json"
         if child.is_dir() and raw_p.exists():
             try:
-                d = json.loads(raw_p.read_text(encoding="utf-8-sig"))
+                d, _ = _snapshot(raw_p)
                 runs.append(
                     {
                         "name": child.name,
@@ -221,7 +284,7 @@ def create_webui_server(
                 runs = _list_runs(runs_root)
                 if runs:
                     first = runs[0]["name"]
-                    payload = json.loads((runs_root / first / "raw_decisions.json").read_text(encoding="utf-8-sig"))
+                    payload = _review_payload(runs_root / first / "raw_decisions.json")
                     payload["run_name"] = first
                 else:
                     rub = load_rubric(rubric_path, None)
@@ -249,7 +312,7 @@ def create_webui_server(
                 if not raw_p.exists():
                     self._send_json({"ok": False, "error": "Run not found"}, 404)
                     return
-                payload = json.loads(raw_p.read_text(encoding="utf-8-sig"))
+                payload = _review_payload(raw_p)
                 payload["run_name"] = name
                 self._send_json(payload)
                 return
@@ -279,8 +342,8 @@ def create_webui_server(
                 if not raw_p.exists():
                     self.send_error(404)
                     return
-                items = json.loads(raw_p.read_text(encoding="utf-8-sig")).get("items") or []
-                target = next((it for it in items if it.get("clip_id") == clip_id), None)
+                _, by_id = _snapshot(raw_p)
+                target = by_id.get(clip_id)
                 if not target:
                     self.send_error(404, "Clip not found")
                     return
@@ -290,7 +353,7 @@ def create_webui_server(
                         self.send_error(404, "Exact proxy not found; select the original clip")
                         return
                 else:
-                    vp = Path(target["abs_path"])
+                    vp = resolve_original(target, run_dir)
                 self._stream_file(vp, "video/mp4")
                 return
 

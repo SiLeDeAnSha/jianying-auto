@@ -249,7 +249,9 @@ DEFAULT_REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <option value="A">仅 A 级</option>
         <option value="B">仅 B 级</option>
         <option value="C">仅 C 级</option>
-        <option value="D">仅 D 级（废片）</option>
+        <option value="D">仅 D 级（待复核）</option>
+        <option value="conflict">清理与题材评分冲突</option>
+        <option value="missing">原片路径失效</option>
       </select>
       <select id="roleFilter"><option value="">全部主体</option></select>
       <select id="scaleFilter"><option value="">全部景别</option></select>
@@ -401,11 +403,14 @@ function stretchScore(score15) {
   return Math.max(0, Math.min(1, (score15 - lo) / (hi - lo)));
 }
 
-function scoreItem(item) {
+function scoreItem(item, presetName = activePreset, settings = null) {
+  const weights = settings ? settings.weights || {} : workingWeights;
+  const bonuses = settings ? settings.bonuses || {} : workingBonuses;
+  const penalties = settings ? settings.penalties || {} : workingPenalties;
   const ans = item.answers || {};
-  const wSum = Object.values(workingWeights).reduce((s, v) => s + Math.max(0, Number(v)), 0);
+  const wSum = Object.values(weights).reduce((s, v) => s + Math.max(0, Number(v)), 0);
   let posRaw = 0;
-  for (const [qid, w] of Object.entries(workingWeights)) {
+  for (const [qid, w] of Object.entries(weights)) {
     const wf = Math.max(0, Number(w));
     if (!wf || !ans[qid]) continue;
     const a = ans[qid];
@@ -415,18 +420,18 @@ function scoreItem(item) {
   const baseScore = wSum > 0 ? (posRaw / wSum) * 100 : 50;
 
   let bonusTotal = 0;
-  for (const [qid, cmap] of Object.entries(workingBonuses)) {
+  for (const [qid, cmap] of Object.entries(bonuses)) {
     const a = ans[qid];
     if (a && a.type === 'choice' && cmap[a.choice] !== undefined) bonusTotal += Number(cmap[a.choice]);
   }
 
   const role = (ans.subject_role || {}).choice || '';
   const tags = (item.tags || []).join(' ');
-  const detailPreset = ['qc_cleanup', 'broll_clean'].includes(activePreset) && role !== 'unusable_misc';
+  const detailPreset = ['qc_cleanup', 'broll_clean'].includes(presetName) && role !== 'unusable_misc';
   const screen = detailPreset && (role === 'text_signage' || /屏幕|screen/i.test(tags));
   const detail = detailPreset && (screen || role === 'object_detail' || /静物|细节特写|教材|书本|手作|屏幕|book|textbook|handcraft|screen/i.test(tags));
   let penaltyTotal = 0;
-  for (const [qid, pw] of Object.entries(workingPenalties)) {
+  for (const [qid, pw] of Object.entries(penalties)) {
     const pwf = Number(pw) * (detail && qid === 'is_accidental_dead' ? 0.2 : 1);
     if (pwf <= 0 || !ans[qid]) continue;
     const prob = Number(ans[qid].noul || 0);
@@ -465,7 +470,10 @@ function scoreItem(item) {
   else if (finalScore >= th.B) tier = 'B';
   else if (finalScore >= th.C) tier = 'C';
 
-  return { score_100: finalScore, tier, baseScore, bonusTotal, penaltyTotal, vetoReasons, detailReview };
+  const conflict = !settings && presetName === 'qc_cleanup' && tier === 'D' &&
+    ['event_recap', 'promo_hype'].some(k => RUBRIC.presets[k] &&
+      ['S','A','B'].includes(scoreItem(item,k,RUBRIC.presets[k]).tier));
+  return { score_100: finalScore, tier, conflict, baseScore, bonusTotal, penaltyTotal, vetoReasons, detailReview };
 }
 
 function choiceLabel(item, qid) {
@@ -558,7 +566,8 @@ function getFilteredScored() {
 
   const list = (DATA.items || []).map(item => ({ item, sc: scoreItem(item) }));
   const filtered = list.filter(({ item, sc }) => {
-    if (tierF && sc.tier !== tierF) return false;
+    if (tierF === 'conflict' ? !sc.conflict : tierF === 'missing' ? !item.source_missing :
+        tierF && sc.tier !== tierF) return false;
     if (roleF && (item.answers.subject_role || {}).choice !== roleF) return false;
     if (scaleF && (item.answers.shot_scale || {}).choice !== scaleF) return false;
     if (motionF && (item.answers.camera_motion || {}).choice !== motionF) return false;
@@ -712,7 +721,7 @@ function renderAll() {
     <div class="stat-pill"><span class="dot" style="background:var(--tier-a)"></span>A 优质: <b>${counts.A}</b></div>
     <div class="stat-pill"><span class="dot" style="background:var(--tier-b)"></span>B 可用: <b>${counts.B}</b></div>
     <div class="stat-pill"><span class="dot" style="background:var(--tier-c)"></span>C 备选: <b>${counts.C}</b></div>
-    <div class="stat-pill"><span class="dot" style="background:var(--tier-d)"></span>D 废片: <b>${counts.D}</b></div>
+    <div class="stat-pill"><span class="dot" style="background:var(--tier-d)"></span>D 待复核 <b>${counts.D}</b> · 评分冲突 <b>${all.filter(x => x.sc.conflict).length}</b></div>
     <div class="stat-pill">当前展示: <b>${filtered.length}</b> / ${all.length}</div>
   `;
 
@@ -739,7 +748,7 @@ function renderAll() {
           <span>${item.file}</span>
           <span style="color:var(--muted);font-weight:400;font-size:11px;white-space:nowrap;">${item.size_mb}MB</span>
         </div>
-        <div class="tags">${buildBadgesHtml(item, sc)}</div>
+        <div class="tags">${sc.conflict ? '<strong>题材评分高，保留复看</strong>' : ''}${item.source_missing ? '<strong>原片路径失效</strong>' : ''}${buildBadgesHtml(item, sc)}</div>
         <div class="mini-bars">
           <div class="mini-metric">质感<b>${(ans.visual_aesthetics||{}).score_1_5||'-'}</b></div>
           <div class="mini-metric">张力<b>${(ans.action_energy||{}).score_1_5||'-'}</b></div>
@@ -934,6 +943,7 @@ document.getElementById('exportUpdatesBtn').onclick = () => {
 document.getElementById('copyPathsBtn').onclick = async () => {
   const list = getSelectedItems();
   if (!list.length) return showToast('请先勾选素材');
+  if (list.some(x => x.item.source_missing)) return showToast('所选素材有失效路径，请先复核');
   const uniquePaths = [...new Set(list.map(x => x.item.abs_path))];
   await navigator.clipboard.writeText(uniquePaths.join('\n'));
   showToast(`已复制 ${uniquePaths.length} 个原片绝对路径`);
@@ -941,6 +951,7 @@ document.getElementById('copyPathsBtn').onclick = async () => {
 document.getElementById('copySymlinkBtn').onclick = async () => {
   const list = getSelectedItems();
   if (!list.length) return showToast('请先勾选素材');
+  if (list.some(x => x.item.source_missing)) return showToast('所选素材有失效路径，请先复核');
   const uniquePaths = [...new Set(list.map(x => x.item.abs_path))];
   const targetDir = '~/Desktop/精选素材_导入剪映';
   const lines = [`mkdir -p ${targetDir}`];
@@ -953,13 +964,13 @@ document.getElementById('copySymlinkBtn').onclick = async () => {
 };
 document.getElementById('exportCsvBtn').onclick = () => {
   const { filtered } = getFilteredScored();
-  const header = ['tier','score_100','file','segment','duration_sec','subject_role','shot_scale','camera_motion','abs_path'];
+  const header = ['tier','score_100','file','segment','duration_sec','subject_role','shot_scale','camera_motion','abs_path','review_conflict','source_missing'];
   const rows = [header.join(',')];
   for (const { item, sc } of filtered) {
     rows.push([
       sc.tier, sc.score_100, `"${item.file}"`, `"${item.segment_label}"`, item.duration_sec,
       `"${choiceLabel(item,'subject_role')}"`, `"${choiceLabel(item,'shot_scale')}"`, `"${choiceLabel(item,'camera_motion')}"`,
-      `"${item.abs_path}"`
+      `"${item.abs_path}"`, Boolean(sc.conflict), Boolean(item.source_missing)
     ].join(','));
   }
   const blob = new Blob(['\ufeff' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });

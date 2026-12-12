@@ -25,7 +25,7 @@ _CSV_FIELDS = (
     'action_energy_1_5', 'hook_potential_1_5', 'overall_usability_1_5', 'p_blur', 'p_shaky',
     'p_bad_exposure', 'p_dead', 'p_obstruction', 'p_speech', 'p_speech_ng', 'p_atmosphere',
     'p_establishing', 'p_privacy', 'veto_reasons', 'detail_review', 'src_fps', 'can_slowmo',
-    'suggested_slowmo_speed', 'input_tokens', 'est_cost_usd', 'abs_path',
+    'suggested_slowmo_speed', 'input_tokens', 'est_cost_usd', 'abs_path', 'review_conflict',
 )
 
 
@@ -100,6 +100,9 @@ def export_artifacts(
                 "input_tokens": it["input_tokens"],
                 "est_cost_usd": it["est_cost_usd"],
                 "abs_path": it["abs_path"],
+                "review_conflict": bool(preset_name == "qc_cleanup" and sc["tier"] == "D"
+                    and any(k in rubric["presets"] and compute_preset_score(it, rubric, k)["tier"] in ("S","A","B")
+                            for k in ("event_recap", "promo_hype"))),
             }
         )
     tpl = template_path.read_text(encoding="utf-8") if (template_path and template_path.exists()) else DEFAULT_REVIEW_HTML_TEMPLATE

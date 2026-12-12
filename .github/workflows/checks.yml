@@ -1,0 +1,27 @@
+name: Offline checks
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run checks
+        run: |
+          python -m unittest discover -s tests -p 'test_review_paths.py'
+          python -m unittest discover -s tests -p 'test_screener_facade.py'
+          python -m unittest discover -s tests -p 'test_decision_screener.py'
